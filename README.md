@@ -366,6 +366,9 @@ node dist/cli.js setup --plugin-spec "$PWD"
 Do not run two gateways against the same Inkbox identity at once. A tunnel and its signing credential have one
 active owner; use a separate identity when testing another host concurrently.
 
+When a PR bumps the package version, prefix its title with the new semantic version
+in backticks, followed by a colon and space: `` `0.0.0`: PR title ``.
+
 ## Architecture Notes
 
 - The plugin is a native DeepSeek Harness bundle loaded by the dedicated `inkbox` profile.
