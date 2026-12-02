@@ -20,7 +20,7 @@ const QUOTA_CODES = new Set(['QUOTA'])
 const AUTH_CODES = new Set(['INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'AUTHENTICATION', 'PERMISSION'])
 const UNAVAILABLE_CODES = new Set(['RATE_LIMIT', 'SERVER', 'OVERLOADED', 'TIMEOUT', 'TRANSPORT'])
 const QUOTA =
-  /insufficient[_ ]quota|usage[_ ]?limit[_ ]?exceeded|quota[_ ]exceeded|exceeded your current quota|credit balance is too low|insufficient[_ ](?:balance|credits?|funds)|run out of credits|billing|spending limit|payment[_ ]required/i
+  /insufficient[_ ]quota|usage[_ ]?limit[_ ]?exceeded|quota[_ ]exceeded|exceeded your current quota|credit balance is too low|insufficient[_ ](?:balance|credits?|funds)|run out of credits|billing[_ ](?:error|details)|spending limit|payment[_ ]required/i
 const AUTH =
   /invalid[_ ]api[_ ]key|incorrect api key|authentication[_ ](?:error|failed|fails)|permission[_ ]error|unauthori[sz]ed|model[_ ]not[_ ]found|does not have access to (?:the )?model|invalid[_ ]credential|missing[_ ]credential/i
 const UNAVAILABLE =

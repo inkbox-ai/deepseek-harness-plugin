@@ -20,6 +20,7 @@ describe('classifyModelFailure', () => {
   it.each([
     undefined,
     { message: 'tool loop exploded', code: 'UNKNOWN' },
+    { message: 'billing webhook returned 400', code: 'INTERNAL' },
     { message: 'context window exceeded', code: 'CONTEXT_WINDOW_EXCEEDED', status: 400 },
     { message: 'empty response', code: 'EMPTY_RESPONSE' },
   ])('leaves %j unclassified', (failure) => {
