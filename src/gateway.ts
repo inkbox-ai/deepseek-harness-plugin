@@ -39,6 +39,7 @@ import {
   sweepInboundFiles,
   writeInboundFiles,
 } from './inbound.js'
+import { type ModelFailureCode, ModelTurnError } from './model-failure.js'
 import { PendingPrompts, type ReplyAuthor } from './pending.js'
 import {
   authenticateCallWebSocket,
@@ -864,9 +865,20 @@ export class Gateway {
     }
   }
 
-  eventState(eventId: string): 'absent' | 'pending' | 'completed' | 'failed' | 'uncertain' {
+  /** A classified model failure carries its code; every other outcome stays a plain state. */
+  eventState(
+    eventId: string,
+  ):
+    | 'absent'
+    | 'pending'
+    | 'completed'
+    | 'failed'
+    | 'uncertain'
+    | { state: 'failed'; code: ModelFailureCode } {
     const state = this.state.snapshot()
     if (state.replied[eventId] !== undefined) return 'completed'
+    const failure = state.failed[eventId]
+    if (failure !== undefined) return { state: 'failed', code: failure.code }
     for (const [id, delivery] of Object.entries(state.deliveries)) {
       if (!delivery.eventIds.includes(eventId)) continue
       if (delivery.state === 'rejected' || delivery.state === 'quarantined') return 'failed'
@@ -1059,6 +1071,12 @@ export class Gateway {
     } catch (error) {
       this.stopTypingForEvents(active.events)
       this.log.error('[inkbox] inbound turn failed', error)
+      if (error instanceof ModelTurnError) {
+        const { code } = error
+        await this.state.mutate((state) => {
+          for (const event of active.events) state.failed[event.eventId] = { code, at: Date.now() }
+        })
+      }
     } finally {
       if (queue.active === active) queue.active = undefined
       if (queue.buffered.length > 0 && !this.closing) {

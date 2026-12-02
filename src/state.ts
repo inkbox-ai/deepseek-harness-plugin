@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdir, open, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import lockfile from 'proper-lockfile'
+import { MODEL_FAILURE_CODES, type ModelFailureCode } from './model-failure.js'
 import type { ReplyTarget } from './routing.js'
 
 export interface RouteRecord {
@@ -18,6 +19,12 @@ export interface PendingDelivery {
   nextAttemptAt: number
 }
 
+/** An event whose turn ended with a classified model failure. */
+export interface FailedEvent {
+  code: ModelFailureCode
+  at: number
+}
+
 /** A native Slack stop and the turns it targeted when first received. */
 export interface SlackStopReceipt {
   targets: string[]
@@ -30,6 +37,7 @@ export interface GatewayState {
   routes: Record<string, RouteRecord>
   seen: Record<string, number>
   replied: Record<string, number>
+  failed: Record<string, FailedEvent>
   deliveries: Record<string, PendingDelivery>
   slackStops: Record<string, SlackStopReceipt>
 }
@@ -43,6 +51,7 @@ function freshState(): GatewayState {
     routes: {},
     seen: {},
     replied: {},
+    failed: {},
     deliveries: {},
     slackStops: {},
   }
@@ -60,9 +69,21 @@ function validate(value: unknown): GatewayState {
     routes: raw.routes && typeof raw.routes === 'object' ? raw.routes : {},
     seen: raw.seen && typeof raw.seen === 'object' ? raw.seen : {},
     replied: raw.replied && typeof raw.replied === 'object' ? raw.replied : {},
+    failed: validateFailed(raw.failed),
     deliveries: validateDeliveries(raw.deliveries),
     slackStops: validateSlackStops(raw.slackStops),
   }
+}
+
+function validateFailed(value: unknown): Record<string, FailedEvent> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
+  const validated: Record<string, FailedEvent> = {}
+  for (const [id, candidate] of Object.entries(value)) {
+    const raw = candidate as Partial<FailedEvent> | null
+    if (raw && MODEL_FAILURE_CODES.includes(raw.code as ModelFailureCode) && typeof raw.at === 'number')
+      validated[id] = { code: raw.code as ModelFailureCode, at: raw.at }
+  }
+  return validated
 }
 
 function validateSlackStops(value: unknown): Record<string, SlackStopReceipt> {
@@ -176,6 +197,7 @@ function prune(state: GatewayState, now: number): void {
   for (const table of [state.seen, state.replied]) {
     for (const [key, timestamp] of Object.entries(table)) if (timestamp < cutoff) delete table[key]
   }
+  for (const [key, failure] of Object.entries(state.failed)) if (failure.at < cutoff) delete state.failed[key]
   for (const [key, receipt] of Object.entries(state.slackStops))
     if (receipt.at < cutoff) delete state.slackStops[key]
 }

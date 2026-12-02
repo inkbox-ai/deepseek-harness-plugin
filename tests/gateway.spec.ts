@@ -26,6 +26,7 @@ import {
   InboundStore,
   parseInbound,
 } from '../src/inbound.js'
+import { ModelTurnError } from '../src/model-failure.js'
 import type { InkboxRuntime } from '../src/runtime.js'
 import { VoiceNoteNotAdmitted } from '../src/voice-notes.js'
 
@@ -884,6 +885,46 @@ it('retains uncertain delivery and per-event ownership after a lost response', a
   expect(gateway.activity().deliveries).toBe(0)
   expect(gateway.activity().uncertain).toBe(1)
   await gateway.close()
+})
+
+describe('model provider failure', () => {
+  it.each([
+    [
+      'a quota failure as failed',
+      new ModelTurnError('refused', 'model_quota_exceeded'),
+      { state: 'failed', code: 'model_quota_exceeded' },
+    ],
+    [
+      'an auth failure as failed',
+      new ModelTurnError('refused', 'model_auth_failed'),
+      { state: 'failed', code: 'model_auth_failed' },
+    ],
+    ['an unclassified failure as uncertain', new Error('turn failed'), 'uncertain'],
+  ])('reports %s', async (_name, error, expected) => {
+    const { gateway, identity } = await harness()
+    vi.spyOn(gateway.agents, 'run').mockRejectedValue(error)
+    await gateway.handleRequest(email('model-failure'))
+    await vi.waitFor(() => expect(gateway.eventState('model-failure')).toEqual(expected))
+    expect(identity.sendEmail).not.toHaveBeenCalled()
+    expect(gateway.activity()).toMatchObject({ active: 0, uncertain: 0 })
+    await gateway.close()
+  })
+
+  it('keeps a classified failure across a restart', async () => {
+    const first = await harness()
+    vi.spyOn(first.gateway.agents, 'run').mockRejectedValue(
+      new ModelTurnError('refused', 'model_unavailable'),
+    )
+    await first.gateway.handleRequest(email('model-failure'))
+    await vi.waitFor(() => expect(first.gateway.eventState('model-failure')).not.toBe('pending'))
+    await first.gateway.close()
+    const restarted = await harness(0, undefined, {}, [], false, first.stateDir)
+    expect(restarted.gateway.eventState('model-failure')).toEqual({
+      state: 'failed',
+      code: 'model_unavailable',
+    })
+    await restarted.gateway.close()
+  })
 })
 
 it('distinguishes accepted, completed and lost native event ownership', async () => {

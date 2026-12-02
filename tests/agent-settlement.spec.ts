@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { expect, it, vi } from 'vitest'
 import { AgentManager, settleAgent } from '../src/agent-manager.js'
+import { ModelTurnError } from '../src/model-failure.js'
 
 it('waits for owned running and stopping jobs and their subsequent native turns', async () => {
   const pending = [
@@ -78,4 +79,48 @@ it('submits nothing when the run is aborted before it starts', async () => {
     manager.run('inbound:src', 'hi', { signal: AbortSignal.abort(new Error('stop')) }),
   ).rejects.toThrow('stop')
   expect(agent.followup).not.toHaveBeenCalled()
+})
+
+function endedAgent(error: Record<string, unknown>) {
+  const agent = {
+    session: {
+      id: 'session',
+      seq: 0,
+      events: [
+        {
+          seq: 0,
+          type: 'assistant/message',
+          data: { message: { content: [{ type: 'text', text: 'partial' }] } },
+        },
+        { seq: 1, type: 'turn/end', data: { reason: { kind: 'error', error } } },
+      ],
+    },
+    whenIdle: vi.fn(async () => {}),
+    followup: vi.fn(),
+    cancel: vi.fn(),
+  }
+  const ctx = { sessions: { flush: vi.fn(async () => {}) } } as unknown as Context
+  const manager = new AgentManager(ctx, {} as never, {} as never)
+  vi.spyOn(manager, 'get').mockResolvedValue(agent as unknown as Agent)
+  return manager
+}
+
+it.each([
+  [{ message: 'Insufficient Balance', code: 'QUOTA', status: 402 }, 'model_quota_exceeded'],
+  [{ message: 'Authentication Fails', code: 'UNKNOWN', status: 401 }, 'model_auth_failed'],
+  [{ message: 'Server overloaded', code: 'SERVER', status: 503 }, 'model_unavailable'],
+])('fails a turn that ended with a provider failure (%j)', async (error, code) => {
+  const failure = await endedAgent(error)
+    .run('inbound:src', 'hi')
+    .catch((reason: unknown) => reason)
+  expect(failure).toBeInstanceOf(ModelTurnError)
+  expect((failure as ModelTurnError).code).toBe(code)
+})
+
+it('keeps an unclassified turn failure on the existing path', async () => {
+  const error = { message: 'tool loop exploded', code: 'UNKNOWN' }
+  expect(await endedAgent(error).run('inbound:src', 'hi')).toBe('partial')
+  await expect(endedAgent(error).run('inbound:src', 'hi', { failOnError: true })).rejects.not.toBeInstanceOf(
+    ModelTurnError,
+  )
 })

@@ -11,6 +11,7 @@ import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { type SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { ResolvedConfig } from './config.js'
+import { classifyModelFailure, ModelTurnError } from './model-failure.js'
 import type { RouteRecord, StateStore } from './state.js'
 
 interface ManagedAgent {
@@ -97,10 +98,8 @@ export class AgentManager {
     }
     await this.ctx.sessions.flush(agent.session)
     signal?.throwIfAborted()
-    if (options.failOnError) {
-      const failure = turnFailure(agent.session.events, firstSeq)
-      if (failure !== undefined) throw failure
-    }
+    const failure = turnFailure(agent.session.events, firstSeq)
+    if (failure !== undefined && (options.failOnError || failure instanceof ModelTurnError)) throw failure
     return summarize(agent.session.events, firstSeq)
   }
 
@@ -161,7 +160,11 @@ export function turnFailure(events: readonly SessionEvent[], firstSeq: number): 
   for (const event of events) {
     if (event.seq < firstSeq || event.type !== 'turn/end') continue
     const reason = event.data.reason
-    if (reason.kind === 'error') return new Error(reason.error.message || 'Agent turn failed')
+    if (reason.kind === 'error') {
+      const message = reason.error.message || 'Agent turn failed'
+      const code = classifyModelFailure(reason.error)
+      return code ? new ModelTurnError(message, code) : new Error(message)
+    }
     if (reason.kind === 'aborted' || reason.kind === 'interrupted')
       return new TurnCancelledError(`Agent turn ${reason.kind}`)
   }
