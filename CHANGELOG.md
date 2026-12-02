@@ -2,7 +2,7 @@
 
 ## 0.2.9
 
-- When a turn ends because the model provider refused or could not serve it, record the delivery as failed with a code (`model_quota_exceeded`, `model_auth_failed` or `model_unavailable`) instead of leaving it uncertain or completing it with a partial answer. No reply is sent for that turn, and the outcome is kept in the gateway state across restarts. Failures that cannot be classified behave as before.
+- When a turn ends because the model provider refused or could not serve it, record the delivery as failed with a code (`model_quota_exceeded`, `model_auth_failed` or `model_unavailable`) instead of leaving it uncertain or completing it with a partial answer. No reply is sent for that turn, and the outcome is kept in the gateway state across restarts. Failures that cannot be classified behave as before. A reply the agent already sent for that event keeps it replied, and a reply whose send is unconfirmed keeps it uncertain. A refusal followed by a later turn of the same run that ends normally (for example, a background job's follow-up) keeps that later answer.
 
 ## 0.2.8
 

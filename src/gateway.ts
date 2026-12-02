@@ -1073,8 +1073,15 @@ export class Gateway {
       this.log.error('[inkbox] inbound turn failed', error)
       if (error instanceof ModelTurnError) {
         const { code } = error
+        // A reply sent before the refusal settles the event as replied; an unconfirmed one stays uncertain.
+        const source = active.events.at(-1)
+        const terminal = this.runtime.remoteTools && source ? await replyState(this.runtime, source) : 'none'
+        if (terminal === 'uncertain') return
         await this.state.mutate((state) => {
-          for (const event of active.events) state.failed[event.eventId] = { code, at: Date.now() }
+          for (const event of active.events) {
+            if (terminal === 'accepted') state.replied[event.eventId] = Date.now()
+            else state.failed[event.eventId] = { code, at: Date.now() }
+          }
         })
       }
     } finally {

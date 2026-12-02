@@ -157,13 +157,24 @@ export function summarize(events: readonly SessionEvent[], firstSeq: number): st
 export class TurnCancelledError extends Error {}
 
 export function turnFailure(events: readonly SessionEvent[], firstSeq: number): Error | undefined {
-  for (const event of events) {
-    if (event.seq < firstSeq || event.type !== 'turn/end') continue
+  const ends = events.filter((event) => event.seq >= firstSeq && event.type === 'turn/end')
+  for (const [index, event] of ends.entries()) {
+    if (event.type !== 'turn/end') continue
     const reason = event.data.reason
     if (reason.kind === 'error') {
       const message = reason.error.message || 'Agent turn failed'
       const code = classifyModelFailure(reason.error)
-      return code ? new ModelTurnError(message, code) : new Error(message)
+      if (!code) return new Error(message)
+      // A later turn of the same run (a background job's follow-up) that ended cleanly answered after the refusal.
+      const recovered = ends
+        .slice(index + 1)
+        .some(
+          (later) =>
+            later.type === 'turn/end' &&
+            !['error', 'aborted', 'interrupted'].includes(later.data.reason.kind),
+        )
+      if (!recovered) return new ModelTurnError(message, code)
+      continue
     }
     if (reason.kind === 'aborted' || reason.kind === 'interrupted')
       return new TurnCancelledError(`Agent turn ${reason.kind}`)

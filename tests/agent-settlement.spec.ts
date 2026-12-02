@@ -81,7 +81,7 @@ it('submits nothing when the run is aborted before it starts', async () => {
   expect(agent.followup).not.toHaveBeenCalled()
 })
 
-function endedAgent(error: Record<string, unknown>) {
+function endedAgent(error: Record<string, unknown>, later: { kind: string }[] = []) {
   const agent = {
     session: {
       id: 'session',
@@ -93,6 +93,7 @@ function endedAgent(error: Record<string, unknown>) {
           data: { message: { content: [{ type: 'text', text: 'partial' }] } },
         },
         { seq: 1, type: 'turn/end', data: { reason: { kind: 'error', error } } },
+        ...later.map((reason, index) => ({ seq: 2 + index, type: 'turn/end', data: { reason } })),
       ],
     },
     whenIdle: vi.fn(async () => {}),
@@ -115,6 +116,14 @@ it.each([
     .catch((reason: unknown) => reason)
   expect(failure).toBeInstanceOf(ModelTurnError)
   expect((failure as ModelTurnError).code).toBe(code)
+})
+
+it('keeps the answer of a later turn that ended after a classified refusal', async () => {
+  const error = { message: 'Server overloaded', code: 'SERVER', status: 503 }
+  expect(await endedAgent(error, [{ kind: 'completed' }]).run('inbound:src', 'hi')).toBe('partial')
+  await expect(endedAgent(error, [{ kind: 'aborted' }]).run('inbound:src', 'hi')).rejects.toBeInstanceOf(
+    ModelTurnError,
+  )
 })
 
 it('keeps an unclassified turn failure on the existing path', async () => {

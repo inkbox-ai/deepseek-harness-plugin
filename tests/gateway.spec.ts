@@ -56,6 +56,18 @@ vi.mock('@inkbox/sdk', async (original) => ({
   verifyWebhook: vi.fn(() => tunnel.verify),
 }))
 
+const terminal = vi.hoisted(() => ({ state: undefined as 'none' | 'accepted' | 'uncertain' | undefined }))
+
+vi.mock('../src/terminal-reply.js', async (original) => {
+  const actual = await original<typeof import('../src/terminal-reply.js')>()
+  return {
+    ...actual,
+    replyState: vi.fn(
+      async (...args: Parameters<typeof actual.replyState>) => terminal.state ?? actual.replyState(...args),
+    ),
+  }
+})
+
 vi.mock('@inkbox/sdk/tunnels/connect', () => ({
   connect: tunnel.connect,
 }))
@@ -908,6 +920,24 @@ describe('model provider failure', () => {
     expect(identity.sendEmail).not.toHaveBeenCalled()
     expect(gateway.activity()).toMatchObject({ active: 0, uncertain: 0 })
     await gateway.close()
+  })
+
+  it.each([
+    ['settles an already sent reply as replied', 'accepted', 'completed'],
+    ['keeps an unconfirmed reply uncertain', 'uncertain', 'uncertain'],
+  ] as const)('%s', async (_name, reply, expected) => {
+    const { gateway } = await harness()
+    ;(gateway as unknown as { runtime: InkboxRuntime }).runtime.remoteTools = {} as never
+    terminal.state = reply
+    try {
+      vi.spyOn(gateway.agents, 'run').mockRejectedValue(new ModelTurnError('refused', 'model_unavailable'))
+      await gateway.handleRequest(email('model-failure'))
+      await vi.waitFor(() => expect(gateway.eventState('model-failure')).toBe(expected))
+      expect(gateway.state.snapshot().failed['model-failure']).toBeUndefined()
+    } finally {
+      terminal.state = undefined
+      await gateway.close()
+    }
   })
 
   it('keeps a classified failure across a restart', async () => {
