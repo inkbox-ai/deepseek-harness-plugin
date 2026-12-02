@@ -56,14 +56,18 @@ vi.mock('@inkbox/sdk', async (original) => ({
   verifyWebhook: vi.fn(() => tunnel.verify),
 }))
 
-const terminal = vi.hoisted(() => ({ state: undefined as 'none' | 'accepted' | 'uncertain' | undefined }))
+const terminal = vi.hoisted(() => ({
+  state: undefined as 'none' | 'accepted' | 'uncertain' | undefined,
+  byEvent: {} as Record<string, 'none' | 'accepted' | 'uncertain'>,
+}))
 
 vi.mock('../src/terminal-reply.js', async (original) => {
   const actual = await original<typeof import('../src/terminal-reply.js')>()
   return {
     ...actual,
     replyState: vi.fn(
-      async (...args: Parameters<typeof actual.replyState>) => terminal.state ?? actual.replyState(...args),
+      async (...args: Parameters<typeof actual.replyState>) =>
+        terminal.byEvent[args[1].eventId] ?? terminal.state ?? actual.replyState(...args),
     ),
   }
 })
@@ -936,6 +940,43 @@ describe('model provider failure', () => {
       expect(gateway.state.snapshot().failed['model-failure']).toBeUndefined()
     } finally {
       terminal.state = undefined
+      await gateway.close()
+    }
+  })
+
+  it.each([
+    ['marks the answered event replied and the steered one failed', 'accepted'],
+    ['leaves the batch uncertain while an earlier reply is unconfirmed', 'uncertain'],
+  ] as const)('%s', async (_name, reply) => {
+    const { gateway } = await harness()
+    ;(gateway as unknown as { runtime: InkboxRuntime }).runtime.remoteTools = {} as never
+    terminal.byEvent = { 'batch-first': reply, 'batch-second': 'none' }
+    try {
+      let refuse: ((error: Error) => void) | undefined
+      vi.spyOn(gateway.agents, 'run').mockImplementation(
+        () =>
+          new Promise<string>((_resolve, reject) => {
+            refuse = reject
+          }),
+      )
+      const steer = vi.spyOn(gateway.agents, 'steer').mockResolvedValue()
+      await gateway.handleRequest(email('batch-first', 'First'))
+      await vi.waitFor(() => expect(refuse).toBeTypeOf('function'))
+      await gateway.handleRequest(email('batch-second', 'Second'))
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledOnce())
+      refuse?.(new ModelTurnError('refused', 'model_quota_exceeded'))
+      await vi.waitFor(() => expect(gateway.activity().active).toBe(0))
+      const { replied, failed } = gateway.state.snapshot()
+      if (reply === 'accepted') {
+        expect(replied['batch-first']).toBeTypeOf('number')
+        expect(failed['batch-first']).toBeUndefined()
+        expect(failed['batch-second']).toMatchObject({ code: 'model_quota_exceeded' })
+      } else {
+        expect([replied['batch-first'], replied['batch-second']]).toEqual([undefined, undefined])
+        expect([failed['batch-first'], failed['batch-second']]).toEqual([undefined, undefined])
+      }
+    } finally {
+      terminal.byEvent = {}
       await gateway.close()
     }
   })
