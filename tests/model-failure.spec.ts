@@ -5,6 +5,7 @@ describe('classifyModelFailure', () => {
   it.each([
     [{ message: 'Insufficient Balance', code: 'QUOTA', status: 402 }, 'model_quota_exceeded'],
     [{ message: 'You exceeded your current quota', code: 'RATE_LIMIT', status: 429 }, 'model_quota_exceeded'],
+    [{ message: '{"error":{"code":"payment_required"}}', code: 'UNKNOWN' }, 'model_quota_exceeded'],
     [{ message: 'Your credit balance is too low', code: 'UNKNOWN', status: 400 }, 'model_quota_exceeded'],
     [{ message: 'Authentication Fails', code: 'UNKNOWN', status: 401 }, 'model_auth_failed'],
     [{ message: 'key rejected', code: 'INVALID_CREDENTIAL' }, 'model_auth_failed'],
