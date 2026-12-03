@@ -59,16 +59,17 @@ vi.mock('@inkbox/sdk', async (original) => ({
 const terminal = vi.hoisted(() => ({
   state: undefined as 'none' | 'accepted' | 'uncertain' | undefined,
   byEvent: {} as Record<string, 'none' | 'accepted' | 'uncertain'>,
+  gate: undefined as Promise<void> | undefined,
 }))
 
 vi.mock('../src/terminal-reply.js', async (original) => {
   const actual = await original<typeof import('../src/terminal-reply.js')>()
   return {
     ...actual,
-    replyState: vi.fn(
-      async (...args: Parameters<typeof actual.replyState>) =>
-        terminal.byEvent[args[1].eventId] ?? terminal.state ?? actual.replyState(...args),
-    ),
+    replyState: vi.fn(async (...args: Parameters<typeof actual.replyState>) => {
+      await terminal.gate
+      return terminal.byEvent[args[1].eventId] ?? terminal.state ?? actual.replyState(...args)
+    }),
   }
 })
 
@@ -940,6 +941,38 @@ describe('model provider failure', () => {
       expect(gateway.state.snapshot().failed['model-failure']).toBeUndefined()
     } finally {
       terminal.state = undefined
+      await gateway.close()
+    }
+  })
+
+  it('runs a message that arrives while a refused batch settles as its own next batch', async () => {
+    const { gateway } = await harness()
+    ;(gateway as unknown as { runtime: InkboxRuntime }).runtime.remoteTools = {} as never
+    let open: (() => void) | undefined
+    terminal.gate = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    terminal.byEvent = { 'refused-first': 'none', 'refused-late': 'none' }
+    try {
+      const run = vi
+        .spyOn(gateway.agents, 'run')
+        .mockRejectedValueOnce(new ModelTurnError('refused', 'model_quota_exceeded'))
+        .mockResolvedValueOnce('')
+      const steer = vi.spyOn(gateway.agents, 'steer').mockResolvedValue()
+      await gateway.handleRequest(email('refused-first', 'First'))
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+      // The refused run has ended and its batch is still reading reply receipts.
+      await gateway.handleRequest(email('refused-late', 'Late'))
+      open?.()
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+      await vi.waitFor(() => expect(gateway.activity().active).toBe(0))
+      expect(steer).not.toHaveBeenCalled()
+      const { failed } = gateway.state.snapshot()
+      expect(failed['refused-first']).toMatchObject({ code: 'model_quota_exceeded' })
+      expect(failed['refused-late']).toBeUndefined()
+    } finally {
+      terminal.gate = undefined
+      terminal.byEvent = {}
       await gateway.close()
     }
   })

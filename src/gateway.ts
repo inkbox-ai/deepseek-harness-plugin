@@ -1023,7 +1023,10 @@ export class Gateway {
             ...(a2aTasks.size ? { failOnError: true } : {}),
           })
         ).trim()
+        // Nothing more is steered into a run that has ended; new messages start the next batch.
+        active.phase = 'finishing'
       } catch (error) {
+        active.phase = 'finishing'
         if (!active.abort.signal.aborted) {
           // A cancelled or shutdown-interrupted turn is not a failed task.
           if (!this.closing && !(error instanceof TurnCancelledError)) await this.failOpenA2ATasks(a2aTasks)
@@ -1039,7 +1042,6 @@ export class Gateway {
         })
         return
       }
-      active.phase = 'finishing'
       const source = active.events.at(-1)
       const terminal = this.runtime.remoteTools && source ? await replyState(this.runtime, source) : 'none'
       if (terminal === 'uncertain') return
