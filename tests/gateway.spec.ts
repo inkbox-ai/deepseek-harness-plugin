@@ -26,6 +26,7 @@ import {
   InboundStore,
   parseInbound,
 } from '../src/inbound.js'
+import { ModelTurnError } from '../src/model-failure.js'
 import type { InkboxRuntime } from '../src/runtime.js'
 import { VoiceNoteNotAdmitted } from '../src/voice-notes.js'
 
@@ -54,6 +55,23 @@ vi.mock('@inkbox/sdk', async (original) => ({
   ...(await original<typeof import('@inkbox/sdk')>()),
   verifyWebhook: vi.fn(() => tunnel.verify),
 }))
+
+const terminal = vi.hoisted(() => ({
+  state: undefined as 'none' | 'accepted' | 'uncertain' | undefined,
+  byEvent: {} as Record<string, 'none' | 'accepted' | 'uncertain'>,
+  gate: undefined as Promise<void> | undefined,
+}))
+
+vi.mock('../src/terminal-reply.js', async (original) => {
+  const actual = await original<typeof import('../src/terminal-reply.js')>()
+  return {
+    ...actual,
+    replyState: vi.fn(async (...args: Parameters<typeof actual.replyState>) => {
+      await terminal.gate
+      return terminal.byEvent[args[1].eventId] ?? terminal.state ?? actual.replyState(...args)
+    }),
+  }
+})
 
 vi.mock('@inkbox/sdk/tunnels/connect', () => ({
   connect: tunnel.connect,
@@ -884,6 +902,133 @@ it('retains uncertain delivery and per-event ownership after a lost response', a
   expect(gateway.activity().deliveries).toBe(0)
   expect(gateway.activity().uncertain).toBe(1)
   await gateway.close()
+})
+
+describe('model provider failure', () => {
+  it.each([
+    [
+      'a quota failure as failed',
+      new ModelTurnError('refused', 'model_quota_exceeded'),
+      { state: 'failed', code: 'model_quota_exceeded' },
+    ],
+    [
+      'an auth failure as failed',
+      new ModelTurnError('refused', 'model_auth_failed'),
+      { state: 'failed', code: 'model_auth_failed' },
+    ],
+    ['an unclassified failure as uncertain', new Error('turn failed'), 'uncertain'],
+  ])('reports %s', async (_name, error, expected) => {
+    const { gateway, identity } = await harness()
+    vi.spyOn(gateway.agents, 'run').mockRejectedValue(error)
+    await gateway.handleRequest(email('model-failure'))
+    await vi.waitFor(() => expect(gateway.eventState('model-failure')).toEqual(expected))
+    expect(identity.sendEmail).not.toHaveBeenCalled()
+    expect(gateway.activity()).toMatchObject({ active: 0, uncertain: 0 })
+    await gateway.close()
+  })
+
+  it.each([
+    ['settles an already sent reply as replied', 'accepted', 'completed'],
+    ['keeps an unconfirmed reply uncertain', 'uncertain', 'uncertain'],
+  ] as const)('%s', async (_name, reply, expected) => {
+    const { gateway } = await harness()
+    ;(gateway as unknown as { runtime: InkboxRuntime }).runtime.remoteTools = {} as never
+    terminal.state = reply
+    try {
+      vi.spyOn(gateway.agents, 'run').mockRejectedValue(new ModelTurnError('refused', 'model_unavailable'))
+      await gateway.handleRequest(email('model-failure'))
+      await vi.waitFor(() => expect(gateway.eventState('model-failure')).toBe(expected))
+      expect(gateway.state.snapshot().failed['model-failure']).toBeUndefined()
+    } finally {
+      terminal.state = undefined
+      await gateway.close()
+    }
+  })
+
+  it('runs a message that arrives while a refused batch settles as its own next batch', async () => {
+    const { gateway } = await harness()
+    ;(gateway as unknown as { runtime: InkboxRuntime }).runtime.remoteTools = {} as never
+    let open: (() => void) | undefined
+    terminal.gate = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    terminal.byEvent = { 'refused-first': 'none', 'refused-late': 'none' }
+    try {
+      const run = vi
+        .spyOn(gateway.agents, 'run')
+        .mockRejectedValueOnce(new ModelTurnError('refused', 'model_quota_exceeded'))
+        .mockResolvedValueOnce('')
+      const steer = vi.spyOn(gateway.agents, 'steer').mockResolvedValue()
+      await gateway.handleRequest(email('refused-first', 'First'))
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+      // The refused run has ended and its batch is still reading reply receipts.
+      await gateway.handleRequest(email('refused-late', 'Late'))
+      open?.()
+      await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2))
+      await vi.waitFor(() => expect(gateway.activity().active).toBe(0))
+      expect(steer).not.toHaveBeenCalled()
+      const { failed } = gateway.state.snapshot()
+      expect(failed['refused-first']).toMatchObject({ code: 'model_quota_exceeded' })
+      expect(failed['refused-late']).toBeUndefined()
+    } finally {
+      terminal.gate = undefined
+      terminal.byEvent = {}
+      await gateway.close()
+    }
+  })
+
+  it.each([
+    ['marks the answered event replied and the steered one failed', 'accepted'],
+    ['leaves the batch uncertain while an earlier reply is unconfirmed', 'uncertain'],
+  ] as const)('%s', async (_name, reply) => {
+    const { gateway } = await harness()
+    ;(gateway as unknown as { runtime: InkboxRuntime }).runtime.remoteTools = {} as never
+    terminal.byEvent = { 'batch-first': reply, 'batch-second': 'none' }
+    try {
+      let refuse: ((error: Error) => void) | undefined
+      vi.spyOn(gateway.agents, 'run').mockImplementation(
+        () =>
+          new Promise<string>((_resolve, reject) => {
+            refuse = reject
+          }),
+      )
+      const steer = vi.spyOn(gateway.agents, 'steer').mockResolvedValue()
+      await gateway.handleRequest(email('batch-first', 'First'))
+      await vi.waitFor(() => expect(refuse).toBeTypeOf('function'))
+      await gateway.handleRequest(email('batch-second', 'Second'))
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledOnce())
+      refuse?.(new ModelTurnError('refused', 'model_quota_exceeded'))
+      await vi.waitFor(() => expect(gateway.activity().active).toBe(0))
+      const { replied, failed } = gateway.state.snapshot()
+      if (reply === 'accepted') {
+        expect(replied['batch-first']).toBeTypeOf('number')
+        expect(failed['batch-first']).toBeUndefined()
+        expect(failed['batch-second']).toMatchObject({ code: 'model_quota_exceeded' })
+      } else {
+        expect([replied['batch-first'], replied['batch-second']]).toEqual([undefined, undefined])
+        expect([failed['batch-first'], failed['batch-second']]).toEqual([undefined, undefined])
+      }
+    } finally {
+      terminal.byEvent = {}
+      await gateway.close()
+    }
+  })
+
+  it('keeps a classified failure across a restart', async () => {
+    const first = await harness()
+    vi.spyOn(first.gateway.agents, 'run').mockRejectedValue(
+      new ModelTurnError('refused', 'model_unavailable'),
+    )
+    await first.gateway.handleRequest(email('model-failure'))
+    await vi.waitFor(() => expect(first.gateway.eventState('model-failure')).not.toBe('pending'))
+    await first.gateway.close()
+    const restarted = await harness(0, undefined, {}, [], false, first.stateDir)
+    expect(restarted.gateway.eventState('model-failure')).toEqual({
+      state: 'failed',
+      code: 'model_unavailable',
+    })
+    await restarted.gateway.close()
+  })
 })
 
 it('distinguishes accepted, completed and lost native event ownership', async () => {

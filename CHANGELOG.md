@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.9
+
+- When a turn ends because the model provider refused or could not serve it, record the delivery as failed with a code (`model_quota_exceeded`, `model_auth_failed` or `model_unavailable`) instead of leaving it uncertain or completing it with a partial answer. No reply is sent for that turn, and the outcome is kept in the gateway state across restarts. Failures that cannot be classified behave as before. A reply the agent already sent for that event keeps it replied, and a reply whose send is unconfirmed keeps it uncertain. A refusal followed by a later turn of the same run that ends normally (for example, a background job's follow-up) keeps that later answer.
+
 ## 0.2.8
 
 - Add Vault credential tools: `inkbox_credentials_list` (metadata only, works while locked), `inkbox_credentials_get_login`, `inkbox_credentials_get_api_key`, `inkbox_credentials_get_ssh_key` and `inkbox_totp_code`. Plaintext reads reject a malformed secret ID before anything else, ask for approval unless Inkbox tools are trusted, check that the credential is shared with the configured identity before and after decrypting it, and unlock with `INKBOX_DEEPSEEK_VAULT_KEY` on every read without keeping decrypted credentials cached. Login results report `has_totp` and never include the TOTP seed. When hosted by Inkbox, save the key as a Secret in the identity's Env vars tab; when self-hosted, export it where the Harness is launched or add it to the Harness `.env`.

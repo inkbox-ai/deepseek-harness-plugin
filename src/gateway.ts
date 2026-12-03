@@ -39,6 +39,7 @@ import {
   sweepInboundFiles,
   writeInboundFiles,
 } from './inbound.js'
+import { type ModelFailureCode, ModelTurnError } from './model-failure.js'
 import { PendingPrompts, type ReplyAuthor } from './pending.js'
 import {
   authenticateCallWebSocket,
@@ -864,9 +865,20 @@ export class Gateway {
     }
   }
 
-  eventState(eventId: string): 'absent' | 'pending' | 'completed' | 'failed' | 'uncertain' {
+  /** A classified model failure carries its code; every other outcome stays a plain state. */
+  eventState(
+    eventId: string,
+  ):
+    | 'absent'
+    | 'pending'
+    | 'completed'
+    | 'failed'
+    | 'uncertain'
+    | { state: 'failed'; code: ModelFailureCode } {
     const state = this.state.snapshot()
     if (state.replied[eventId] !== undefined) return 'completed'
+    const failure = state.failed[eventId]
+    if (failure !== undefined) return { state: 'failed', code: failure.code }
     for (const [id, delivery] of Object.entries(state.deliveries)) {
       if (!delivery.eventIds.includes(eventId)) continue
       if (delivery.state === 'rejected' || delivery.state === 'quarantined') return 'failed'
@@ -1011,7 +1023,10 @@ export class Gateway {
             ...(a2aTasks.size ? { failOnError: true } : {}),
           })
         ).trim()
+        // Nothing more is steered into a run that has ended; new messages start the next batch.
+        active.phase = 'finishing'
       } catch (error) {
+        active.phase = 'finishing'
         if (!active.abort.signal.aborted) {
           // A cancelled or shutdown-interrupted turn is not a failed task.
           if (!this.closing && !(error instanceof TurnCancelledError)) await this.failOpenA2ATasks(a2aTasks)
@@ -1027,7 +1042,6 @@ export class Gateway {
         })
         return
       }
-      active.phase = 'finishing'
       const source = active.events.at(-1)
       const terminal = this.runtime.remoteTools && source ? await replyState(this.runtime, source) : 'none'
       if (terminal === 'uncertain') return
@@ -1059,6 +1073,23 @@ export class Gateway {
     } catch (error) {
       this.stopTypingForEvents(active.events)
       this.log.error('[inkbox] inbound turn failed', error)
+      if (error instanceof ModelTurnError) {
+        const { code } = error
+        // A reply sent before the refusal settles its event, and the events batched before it, as
+        // replied; any unconfirmed reply leaves the batch uncertain.
+        const states: string[] = []
+        for (const event of active.events) {
+          states.push(this.runtime.remoteTools ? await replyState(this.runtime, event) : 'none')
+        }
+        if (states.includes('uncertain')) return
+        const answered = states.lastIndexOf('accepted')
+        await this.state.mutate((state) => {
+          active.events.forEach((event, index) => {
+            if (index <= answered) state.replied[event.eventId] = Date.now()
+            else state.failed[event.eventId] = { code, at: Date.now() }
+          })
+        })
+      }
     } finally {
       if (queue.active === active) queue.active = undefined
       if (queue.buffered.length > 0 && !this.closing) {
