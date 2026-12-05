@@ -2,7 +2,16 @@ import { createHmac } from 'node:crypto'
 import { type SlackReplyRoute, type SlackRoute, slackRouteKey } from './slack.js'
 import { voiceNoteContext } from './voice-notes.js'
 
-export type Channel = 'email' | 'sms' | 'imessage' | 'whatsapp' | 'slack' | 'a2a' | 'call' | 'external'
+export type Channel =
+  | 'email'
+  | 'sms'
+  | 'imessage'
+  | 'whatsapp'
+  | 'slack'
+  | 'a2a'
+  | 'call'
+  | 'computer'
+  | 'external'
 
 export type ReplyTarget =
   | { channel: 'email'; to: string; subject: string; inReplyToMessageId?: string }
@@ -58,6 +67,17 @@ export function routeForAddress(address: string, routingKey: string): string {
 function contactRoute(data: Json, address: string, key: string): string {
   const resolved = contactId(data, address)
   return resolved ? `contact:${resolved}` : opaqueRoute('peer', address, key)
+}
+
+const COMPUTER_ID = /^[A-Za-z0-9_-]{1,128}$/
+
+function markerField(value: unknown): string | undefined {
+  return (
+    text(value)
+      ?.replace(/[[\]\r\n]/g, ' ')
+      .trim()
+      .slice(0, 64) || undefined
+  )
 }
 
 function stringify(value: unknown, max = 12_000): string {
@@ -187,6 +207,33 @@ export function routeWebhook(
       replyText: stringify(data.parts ?? data),
       target: { channel: 'none' },
       ...(eventType === 'a2a.task.created' || eventType === 'a2a.task.message' ? { a2aTaskId: taskId } : {}),
+    }
+  }
+
+  if (eventType.startsWith('computer.')) {
+    const computerId = text(data.computer_id)
+    if (computerId === undefined || !COMPUTER_ID.test(computerId)) return undefined
+    const event = markerField(eventType)
+    const state = markerField(data.state)
+    const failure = markerField(data.failure_category)
+    const marker = [`event=${event}`, `computer_id=${computerId}`]
+    const details = [`Computer ${computerId}: ${event}.`]
+    if (state) {
+      marker.push(`state=${state}`)
+      details.push(`State: ${state}.`)
+    }
+    if (failure) {
+      marker.push(`failure_category=${failure}`)
+      details.push(`Failure category: ${failure}.`)
+    }
+    return {
+      eventId,
+      routeKey: `computer:${computerId}`,
+      channel: 'computer',
+      context: `[inkbox:computer ${marker.join(' ')}]`,
+      content: details.join(' '),
+      replyText: details.join(' '),
+      target: { channel: 'none' },
     }
   }
 

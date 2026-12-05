@@ -231,6 +231,43 @@ describe('webhook routing', () => {
     })
   })
 
+  it('keeps one session per computer, apart from contact sessions, without automatic replies', () => {
+    const computer = (id: string, eventType: string, data: Record<string, unknown>) =>
+      routeWebhook(
+        {
+          id,
+          event_type: eventType,
+          timestamp: '2026-12-04T00:00:00Z',
+          data: { identity_id: 'identity-1', agent_handle: 'agent', ...data },
+        },
+        key,
+        false,
+      )
+    const started = computer('evt_1', 'computer.started', { computer_id: 'computer-a', state: 'running' })
+    const failed = computer('evt_2', 'computer.failed', {
+      computer_id: 'computer-a',
+      state: 'failed',
+      failure_category: 'boot',
+      contacts: [{ id: 'contact-1' }],
+    })
+    const other = computer('evt_3', 'computer.started', { computer_id: 'computer-b', state: 'running' })
+    expect(started).toMatchObject({
+      routeKey: 'computer:computer-a',
+      channel: 'computer',
+      target: { channel: 'none' },
+    })
+    expect(failed).toMatchObject({
+      eventId: 'evt_2',
+      routeKey: 'computer:computer-a',
+      context:
+        '[inkbox:computer event=computer.failed computer_id=computer-a state=failed failure_category=boot]',
+      content: 'Computer computer-a: computer.failed. State: failed. Failure category: boot.',
+    })
+    expect(other?.routeKey).toBe('computer:computer-b')
+    expect(computer('evt_4', 'computer.started', { state: 'running' })).toBeUndefined()
+    expect(computer('evt_5', 'computer.started', { computer_id: 'bad id]' })).toBeUndefined()
+  })
+
   it('rejects unknown external events unless explicitly enabled', () => {
     const event = { id: 'evt_external', event_type: 'github.push', data: { ref: 'main' } }
     expect(routeWebhook(event, key, false)).toBeUndefined()
