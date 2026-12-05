@@ -234,6 +234,10 @@ npx --yes --package=github:inkbox-ai/deepseek-harness-plugin#main inkbox-deepsee
   a spoken-goodbye grace period, cancels when the caller barges in, and drains pending tool responses before
   ending the call.
 - **External events:** GitHub HMAC webhooks are supported when explicitly enabled and configured.
+- **Computer events:** `computer.*` lifecycle events (created, started, stopped, paused, resumed, failed,
+  deleted) for the identity's computers, from a webhook subscription or a hosted agent trigger, run in one
+  session per computer keyed by `computer_id`, never in a contact's session, and send nothing automatically.
+  The gateway does not subscribe to these events itself.
 
 The setup wizard trusts Inkbox tools so they run without repeated approval prompts. This applies only to the
 plugin's `inkbox_*` tools; other Harness tools and actions keep their own approval behavior. Automated setup
@@ -312,7 +316,7 @@ plain text, iMessage conversational and free of Markdown syntax, calls natural a
 follow-up idempotent.
 
 `channelInstructions` adds operator guidance after the built-in safety policy. Keys can be a channel name
-(`email`, `sms`, `imessage`, `whatsapp`, `slack`, `call`, `a2a`, or `external`) or a contact id. A contact-specific instruction
+(`email`, `sms`, `imessage`, `whatsapp`, `slack`, `call`, `a2a`, `computer`, or `external`) or a contact id. A contact-specific instruction
 takes precedence over the current channel instruction. Blank values are ignored. The current event body is
 kept in a separately labeled untrusted-content block, and each event in a mixed-channel batch receives its
 own policy block.
