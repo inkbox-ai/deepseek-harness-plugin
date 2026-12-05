@@ -2,7 +2,7 @@
 
 ## 0.2.10
 
-- Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed` and `computer.deleted` events, delivered by a webhook subscription or as a hosted agent trigger. Each computer has its own session, keyed on `data.computer_id`, so repeat events for one computer share history and never join a contact's conversation. The turn names the event, computer ID, state and failure category under a new `computer` channel policy, and nothing is sent automatically. `channelInstructions` accepts a `computer` key. Webhook subscriptions are unchanged.
+- Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed` and `computer.deleted` events, delivered by a webhook subscription or as a hosted agent trigger. Each computer has its own session, keyed on `data.computer_id`, so repeat events for one computer share history and never join a contact's conversation. The turn names the event, computer ID, state and failure category under a new `computer` channel policy, and nothing is sent automatically. A computer event's turn that ends with an error is not recorded as replied, even when it produced partial text. `channelInstructions` accepts a `computer` key. Webhook subscriptions are unchanged.
 
 ## 0.2.9
 

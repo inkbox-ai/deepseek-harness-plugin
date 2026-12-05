@@ -904,6 +904,68 @@ it('retains uncertain delivery and per-event ownership after a lost response', a
   await gateway.close()
 })
 
+describe('computer event turn failure', () => {
+  function computer(id: string): Request {
+    return new Request('https://agent.example.test/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-test-signature': 'signed' },
+      body: JSON.stringify({
+        id,
+        event_type: 'computer.failed',
+        timestamp: '2026-12-04T00:00:00Z',
+        data: { computer_id: 'computer-a', state: 'failed', failure_category: 'boot' },
+      }),
+    })
+  }
+
+  // A turn that wrote partial text and then ended with an unclassified error.
+  async function failingTurn(gateway: Gateway) {
+    const agent = {
+      session: {
+        id: 'session',
+        seq: 0,
+        events: [
+          {
+            seq: 0,
+            type: 'assistant/message',
+            data: { message: { content: [{ type: 'text', text: 'partial' }] } },
+          },
+          {
+            seq: 1,
+            type: 'turn/end',
+            data: { reason: { kind: 'error', error: { message: 'tool loop failed', code: 'UNKNOWN' } } },
+          },
+        ],
+      },
+      whenIdle: vi.fn(async () => {}),
+      followup: vi.fn(),
+      cancel: vi.fn(),
+    }
+    ;(gateway.agents as unknown as { ctx: Record<string, unknown> }).ctx.sessions = {
+      flush: vi.fn(async () => {}),
+    }
+    vi.spyOn(gateway.agents, 'get').mockResolvedValue(agent as unknown as Agent)
+  }
+
+  it('leaves the delivery uncertain instead of replied', async () => {
+    const { gateway } = await harness()
+    await failingTurn(gateway)
+    expect((await gateway.handleRequest(computer('computer-event'))).status).toBe(202)
+    await vi.waitFor(() => expect(gateway.eventState('computer-event')).toBe('uncertain'))
+    expect(gateway.state.snapshot().replied['computer-event']).toBeUndefined()
+    await gateway.close()
+  })
+
+  it('keeps the partial reply of an ordinary message', async () => {
+    const { gateway, identity } = await harness()
+    await failingTurn(gateway)
+    await gateway.handleRequest(email('partial-event'))
+    await vi.waitFor(() => expect(gateway.eventState('partial-event')).toBe('completed'))
+    expect(identity.sendEmail).toHaveBeenCalledOnce()
+    await gateway.close()
+  })
+})
+
 describe('model provider failure', () => {
   it.each([
     [
