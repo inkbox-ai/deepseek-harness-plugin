@@ -1015,12 +1015,14 @@ export class Gateway {
     try {
       const prompt = events.map((event) => renderChannelEvent(event, this.config)).join('\n\n')
       const a2aTasks = new Set(events.flatMap((event) => (event.a2aTaskId ? [event.a2aTaskId] : [])))
+      // A2A tasks and computer events settle only on a successful turn, never on partial text.
+      const strict = a2aTasks.size > 0 || events.some((event) => event.channel === 'computer')
       let response: string
       try {
         response = (
           await this.agents.run(routeKey, prompt, {
             signal: active.abort.signal,
-            ...(a2aTasks.size ? { failOnError: true } : {}),
+            ...(strict ? { failOnError: true } : {}),
           })
         ).trim()
         // Nothing more is steered into a run that has ended; new messages start the next batch.

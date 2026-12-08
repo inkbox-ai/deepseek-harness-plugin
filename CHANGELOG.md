@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.10
+
+- Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed` and `computer.deleted` events, delivered by a webhook subscription or as a hosted agent trigger. Each computer has its own session, keyed on `data.computer_id`, so repeat events for one computer share history and never join a contact's conversation. The turn names the event, computer ID, state and failure category under a new `computer` channel policy, and nothing is sent automatically. A computer event's turn that ends with an error is not recorded as replied, even when it produced partial text. `channelInstructions` accepts a `computer` key. Webhook subscriptions are unchanged.
+
 ## 0.2.9
 
 - When a turn ends because the model provider refused or could not serve it, record the delivery as failed with a code (`model_quota_exceeded`, `model_auth_failed` or `model_unavailable`) instead of leaving it uncertain or completing it with a partial answer. No reply is sent for that turn, and the outcome is kept in the gateway state across restarts. Failures that cannot be classified behave as before. A reply the agent already sent for that event keeps it replied, and a reply whose send is unconfirmed keeps it uncertain. A refusal followed by a later turn of the same run that ends normally (for example, a background job's follow-up) keeps that later answer.
