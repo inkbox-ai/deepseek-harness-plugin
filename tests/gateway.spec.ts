@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { type AgentIdentity, type Inkbox, InkboxAPIError } from '@inkbox/sdk'
+import { type AgentIdentity, type Inkbox, InkboxAPIError, MODEL_REFUSAL_REPLIES } from '@inkbox/sdk'
 import type { TunnelListener } from '@inkbox/sdk/tunnels/connect'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TurnCancelledError } from '../src/agent-manager.js'
@@ -26,9 +26,10 @@ import {
   InboundStore,
   parseInbound,
 } from '../src/inbound.js'
-import { ModelTurnError } from '../src/model-failure.js'
+import { ModelTurnError, refusalReply } from '../src/model-failure.js'
 import type { InkboxRuntime } from '../src/runtime.js'
 import { VoiceNoteNotAdmitted } from '../src/voice-notes.js'
+import { REFUSAL_REASONS, REFUSALS, refusedTurnError } from './fixtures/model-refusals.js'
 
 const tunnel = vi.hoisted(() => ({
   connected: true,
@@ -815,6 +816,21 @@ describe('gateway lifecycle and delivery', () => {
       await gateway.close()
     })
 
+    it('fails an open task with the Inkbox reply when the model call was refused', async () => {
+      const { gateway, identity } = await a2aHarness('working')
+      const error = refusedTurnError('customer_credits_exhausted')
+      vi.spyOn(gateway.agents, 'run').mockRejectedValue(
+        new ModelTurnError(error.message, 'model_quota_exceeded', refusalReply(error)),
+      )
+      expect((await gateway.handleRequest(a2a('event-a2a-refused'))).status).toBe(202)
+      await vi.waitFor(() => expect(identity.a2aReply).toHaveBeenCalledOnce())
+      expect(identity.a2aReply).toHaveBeenCalledWith('task-1', {
+        intent: 'fail',
+        text: MODEL_REFUSAL_REPLIES.customer_credits_exhausted,
+      })
+      await gateway.close()
+    })
+
     it.each(['completed', 'failed', 'canceled', 'input_required'])(
       'leaves a %s task unchanged when the run fails',
       async (state) => {
@@ -987,6 +1003,40 @@ describe('model provider failure', () => {
     await vi.waitFor(() => expect(gateway.eventState('model-failure')).toEqual(expected))
     expect(identity.sendEmail).not.toHaveBeenCalled()
     expect(gateway.activity()).toMatchObject({ active: 0, uncertain: 0 })
+    await gateway.close()
+  })
+
+  it.each(REFUSAL_REASONS)('answers a refused model call with the Inkbox reply (%s)', async (reason) => {
+    const { gateway, identity } = await harness()
+    const error = refusedTurnError(reason)
+    vi.spyOn(gateway.agents, 'run').mockRejectedValue(
+      new ModelTurnError(error.message, REFUSALS[reason][2], refusalReply(error)),
+    )
+    await gateway.handleRequest(email('refused-call'))
+    await vi.waitFor(() =>
+      expect(gateway.eventState('refused-call')).toEqual({ state: 'failed', code: REFUSALS[reason][2] }),
+    )
+    await vi.waitFor(() => expect(identity.sendEmail).toHaveBeenCalledOnce())
+    const sent = (identity.sendEmail.mock.calls as unknown as [{ bodyText: string }][])[0]?.[0]
+    expect(sent?.bodyText).toBe(MODEL_REFUSAL_REPLIES[reason])
+    expect(JSON.stringify(identity.sendEmail.mock.calls)).not.toContain(reason)
+    expect(gateway.activity()).toMatchObject({ active: 0, uncertain: 0, deliveries: 0 })
+    await gateway.close()
+  })
+
+  it.each([
+    { message: 'Rate limit reached for requests', code: 'RATE_LIMIT', status: 429 },
+    { message: 'Service Unavailable', code: 'SERVER', status: 503 },
+  ])('keeps a rate limit or outage silent (%j)', async (error) => {
+    const { gateway, identity } = await harness()
+    vi.spyOn(gateway.agents, 'run').mockRejectedValue(
+      new ModelTurnError(error.message, 'model_unavailable', refusalReply(error)),
+    )
+    await gateway.handleRequest(email('unavailable'))
+    await vi.waitFor(() =>
+      expect(gateway.eventState('unavailable')).toEqual({ state: 'failed', code: 'model_unavailable' }),
+    )
+    expect(identity.sendEmail).not.toHaveBeenCalled()
     await gateway.close()
   })
 
