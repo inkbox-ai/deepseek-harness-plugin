@@ -182,6 +182,7 @@ async function harness(
     realtimeModel: 'gpt-realtime-2',
     realtimeVoice: 'cedar',
     channelInstructions,
+    remoteToolsExclude: [],
   }
   const gateway = new Gateway(ctx, runtime, config, {
     info: vi.fn(),

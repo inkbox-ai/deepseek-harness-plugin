@@ -65,6 +65,7 @@ export interface ResolvedConfig {
   realtimeModel: string
   realtimeVoice: string
   channelInstructions: Record<string, string>
+  remoteToolsExclude: string[]
 }
 
 export function resolveConfig(config: Config, harnessHome = process.env.DSH_HOME): ResolvedConfig {
@@ -89,6 +90,10 @@ export function resolveConfig(config: Config, harnessHome = process.env.DSH_HOME
     realtimeModel: config.realtimeModel?.trim() || 'gpt-realtime-2',
     realtimeVoice: config.realtimeVoice?.trim() || 'cedar',
     channelInstructions: { ...config.channelInstructions },
+    remoteToolsExclude: (process.env.INKBOX_REMOTE_TOOLS_EXCLUDE ?? '')
+      .split(',')
+      .map((name) => name.trim())
+      .filter(Boolean),
   }
 }
 
