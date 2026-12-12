@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   BUILTIN_CHANNEL_INSTRUCTIONS,
   renderChannelEvent,
@@ -19,8 +19,22 @@ function event(channel: RoutedEvent['channel'], routeKey = 'contact:contact-1'):
 }
 
 describe('trusted per-event channel instructions', () => {
+  afterEach(() => vi.unstubAllEnvs())
+
+  it('directs hosted reminders to an available schedule tool before confirming', () => {
+    const config = { channelInstructions: {}, remoteToolsExclude: [] }
+    vi.stubEnv('INKBOX_HOSTED_MODE', '1')
+    const prompt = renderChannelEvent(event('email'), config)
+    expect(prompt.split('[untrusted incoming content]')[0]).toContain('inkbox_schedule_create')
+    expect(prompt).toContain('Confirm only after')
+    const excluded = { ...config, remoteToolsExclude: ['inkbox_schedule_create'] }
+    expect(renderChannelEvent(event('email'), excluded)).not.toContain('inkbox_schedule_create')
+    vi.stubEnv('INKBOX_HOSTED_MODE', '')
+    expect(renderChannelEvent(event('email'), config)).not.toContain('inkbox_schedule_create')
+  })
+
   it('keeps policy and authenticated context separate from untrusted content', () => {
-    const prompt = renderChannelEvent(event('sms'), { channelInstructions: {} })
+    const prompt = renderChannelEvent(event('sms'), { channelInstructions: {}, remoteToolsExclude: [] })
     expect(prompt).toContain('[trusted Inkbox channel policy]\nChannel: sms')
     expect(prompt).toContain(BUILTIN_CHANNEL_INSTRUCTIONS.sms)
     expect(prompt).toContain('[trusted Inkbox event context]\n[inkbox:sms]')

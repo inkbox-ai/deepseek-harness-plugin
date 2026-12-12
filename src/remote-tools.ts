@@ -5,6 +5,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { JsonValue } from '@deepseek-ai/dsh-session'
 import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { type RemoteCallOptions, RemoteMcp, type RemoteToolResult } from '@inkbox/sdk/remote-mcp'
+import { hostedScheduleEnabled } from './config.js'
 import type { RoutedEvent } from './routing.js'
 import type { InkboxRuntime } from './runtime.js'
 import { terminalReply } from './terminal-reply.js'
@@ -37,6 +38,7 @@ export class RemoteTools {
 
   register(): void {
     this.registerReply()
+    if (hostedScheduleEnabled(this.runtime.config)) this.registerSchedule()
     this.dispose.push(
       this.ctx.on('agent/pre-step', async (payload, next) => {
         await this.prepare(payload.agent, payload.turn, payload.signal)
@@ -94,6 +96,44 @@ export class RemoteTools {
           },
           output,
           execute: async (args, exec) => this.call(args.name, args.arguments, exec),
+        }),
+      ),
+    )
+  }
+
+  private registerSchedule(): void {
+    const name = 'inkbox_schedule_create'
+    this.dispose.push(
+      this.ctx.tools.register(
+        defineTool({
+          name,
+          description: 'Schedule a reminder or prompt for this agent to run later, even if it goes to sleep.',
+          parameters: {
+            name: { type: 'string', required: true, description: 'Short schedule name.' },
+            prompt: {
+              type: 'string',
+              required: true,
+              description: 'Instructions to follow when the schedule runs.',
+            },
+            timing: {
+              type: 'object',
+              required: true,
+              additionalProperties: false,
+              properties: {
+                kind: { type: 'string', enum: ['once', 'interval', 'cron'], required: true },
+                at: { type: 'string', description: 'For once, an ISO 8601 timestamp with UTC offset.' },
+                seconds: {
+                  type: 'integer',
+                  description: 'For interval, seconds between runs (at least 60).',
+                },
+                expression: { type: 'string', description: 'For cron, a five-field expression.' },
+                timezone: { type: 'string', description: 'For cron, an IANA time zone.' },
+              },
+            },
+            enabled: { type: 'boolean', description: 'Set false to create a paused schedule.' },
+          },
+          output,
+          execute: async (args, exec) => this.call(name, args, exec),
         }),
       ),
     )

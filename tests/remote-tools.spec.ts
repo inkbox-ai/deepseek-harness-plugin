@@ -13,6 +13,7 @@ import type { InkboxRuntime } from '../src/runtime.js'
 const roots: string[] = []
 afterEach(async () => {
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   await Promise.all(roots.splice(0).map((path) => rm(path, { recursive: true, force: true })))
 })
 
@@ -141,6 +142,36 @@ describe('native remote tool relay', () => {
       await h.execute('inkbox_remote_call', { name: 'inkbox_synthetic', arguments: { text: 'Hello' } }),
     ).toHaveProperty('isError', true)
     h.remote.close()
+  })
+
+  it('creates hosted reminders with the declared arguments and a resumable write', async () => {
+    vi.stubEnv('INKBOX_HOSTED_MODE', '1')
+    const h = await harness(true)
+    const name = 'inkbox_schedule_create'
+    h.descriptors.push({
+      description: 'Create schedule',
+      annotations: { readOnlyHint: false },
+      outputSchema: { type: 'object' },
+      name,
+      inputSchema: {
+        type: 'object',
+        properties: { name: { type: 'string' }, prompt: { type: 'string' }, timing: { type: 'object' } },
+        required: ['name', 'prompt', 'timing'],
+        additionalProperties: false,
+      } as unknown as (typeof h.descriptors)[number]['inputSchema'],
+    })
+    await h.prepare(1)
+    const args = {
+      name: 'Reminder',
+      prompt: 'Email the reminder to alice@example.test',
+      timing: { kind: 'once', at: '2028-01-01T09:00:00Z' },
+    }
+    expect(await h.execute(name, args)).toMatchObject({ isError: false, value: h.accepted })
+    expect(h.calls).toMatchObject([
+      { name, arguments: args },
+      { name, arguments: args, requestState: 'synthetic-state' },
+    ])
+    expect(h.approval).not.toHaveBeenCalled()
   })
 
   it('hides excluded tools from discovery and refuses calls to them', async () => {

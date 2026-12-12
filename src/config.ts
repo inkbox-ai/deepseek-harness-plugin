@@ -97,6 +97,12 @@ export function resolveConfig(config: Config, harnessHome = process.env.DSH_HOME
   }
 }
 
+export function hostedScheduleEnabled(config: Pick<ResolvedConfig, 'remoteToolsExclude'>): boolean {
+  return (
+    process.env.INKBOX_HOSTED_MODE === '1' && !config.remoteToolsExclude.includes('inkbox_schedule_create')
+  )
+}
+
 export function boolEnv(value: string | undefined): boolean | undefined {
   if (value === undefined) return undefined
   const normalized = value.trim().toLowerCase()
