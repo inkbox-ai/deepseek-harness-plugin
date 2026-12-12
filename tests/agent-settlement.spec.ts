@@ -1,8 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { MODEL_REFUSAL_REPLIES } from '@inkbox/sdk'
 import { expect, it, vi } from 'vitest'
 import { AgentManager, settleAgent } from '../src/agent-manager.js'
 import { ModelTurnError } from '../src/model-failure.js'
+import { REFUSAL_REASONS, REFUSALS, refusedTurnError } from './fixtures/model-refusals.js'
 
 it('waits for owned running and stopping jobs and their subsequent native turns', async () => {
   const pending = [
@@ -116,6 +118,28 @@ it.each([
     .catch((reason: unknown) => reason)
   expect(failure).toBeInstanceOf(ModelTurnError)
   expect((failure as ModelTurnError).code).toBe(code)
+})
+
+it.each(REFUSAL_REASONS)('carries the Inkbox reply for a refused model call (%s)', async (reason) => {
+  const failure = await endedAgent(refusedTurnError(reason))
+    .run('inbound:src', 'hi')
+    .catch((error: unknown) => error)
+  expect(failure).toBeInstanceOf(ModelTurnError)
+  expect((failure as ModelTurnError).code).toBe(REFUSALS[reason][2])
+  expect((failure as ModelTurnError).refusalReply).toBe(MODEL_REFUSAL_REPLIES[reason])
+})
+
+it('carries no reply for a rate limit or an outage', async () => {
+  for (const error of [
+    { message: 'Rate limit reached for requests', code: 'RATE_LIMIT', status: 429 },
+    { message: 'Service Unavailable', code: 'SERVER', status: 503 },
+  ]) {
+    const failure = (await endedAgent(error)
+      .run('inbound:src', 'hi')
+      .catch((reason: unknown) => reason)) as ModelTurnError
+    expect(failure.code).toBe('model_unavailable')
+    expect(failure.refusalReply).toBeUndefined()
+  }
 })
 
 it('keeps the answer of a later turn that ended after a classified refusal', async () => {

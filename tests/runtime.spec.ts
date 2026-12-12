@@ -28,6 +28,7 @@ async function harness(stack: ResolvedConfig['voiceStack']) {
     realtimeModel: 'gpt-realtime-2',
     realtimeVoice: 'cedar',
     channelInstructions: {},
+    remoteToolsExclude: [],
   }
   const runtime = new InkboxRuntime({} as Context, config)
   const identity = {

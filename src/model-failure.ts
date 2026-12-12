@@ -1,3 +1,5 @@
+import { modelRefusalReason, modelRefusalReply } from '@inkbox/sdk'
+
 export type ModelFailureCode = 'model_quota_exceeded' | 'model_auth_failed' | 'model_unavailable'
 
 export const MODEL_FAILURE_CODES: readonly ModelFailureCode[] = [
@@ -11,9 +13,27 @@ export class ModelTurnError extends Error {
   constructor(
     message: string,
     readonly code: ModelFailureCode,
+    /** The sender-facing reply when Inkbox refused the call for an account reason. */
+    readonly refusalReply?: string,
   ) {
     super(message)
   }
+}
+
+/** The reported failure as text, for finding an Inkbox refusal reason in it. */
+function failureText(failure: unknown): string {
+  if (typeof failure === 'string') return failure
+  const message = (failure as { message?: unknown } | null)?.message
+  let json = ''
+  try {
+    json = JSON.stringify(failure) ?? ''
+  } catch {}
+  return [typeof message === 'string' ? message : '', json].join(' ')
+}
+
+/** The Inkbox refusal reply for a model failure, or undefined when it names no refusal reason. */
+export function refusalReply(failure: unknown): string | undefined {
+  return modelRefusalReply(failureText(failure)) ?? undefined
 }
 
 const QUOTA_CODES = new Set(['QUOTA'])
@@ -32,6 +52,10 @@ const UNAVAILABLE =
  */
 export function classifyModelFailure(failure: unknown): ModelFailureCode | undefined {
   if (!failure) return undefined
+  const refused = modelRefusalReason(failureText(failure))
+  if (refused === 'customer_model_key_rejected') return 'model_auth_failed'
+  // Every other refusal is an account limit that retrying will not clear.
+  if (refused) return 'model_quota_exceeded'
   const value = (typeof failure === 'object' ? failure : {}) as Record<string, unknown>
   const code = typeof value.code === 'string' ? value.code.toUpperCase() : ''
   const status = [value.status, value.statusCode]

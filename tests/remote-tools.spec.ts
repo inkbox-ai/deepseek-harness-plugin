@@ -16,7 +16,7 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((path) => rm(path, { recursive: true, force: true })))
 })
 
-async function harness(incoming = false) {
+async function harness(incoming = false, remoteToolsExclude: string[] = []) {
   const stateDir = await mkdtemp(join(tmpdir(), 'inkbox-remote-native-'))
   roots.push(stateDir)
   const ctx = new Context()
@@ -73,7 +73,7 @@ async function harness(incoming = false) {
     whoami: async () => ({ authSubtype: 'api_key.agent_scoped.claimed' }),
   }
   const runtime = {
-    config: { stateDir, autoApproveInkboxTools: false },
+    config: { stateDir, autoApproveInkboxTools: false, remoteToolsExclude },
     getClient: async () => client,
     getIdentity: async () => ({ id: 'synthetic-identity' }),
   } as unknown as InkboxRuntime
@@ -141,6 +141,28 @@ describe('native remote tool relay', () => {
       await h.execute('inkbox_remote_call', { name: 'inkbox_synthetic', arguments: { text: 'Hello' } }),
     ).toHaveProperty('isError', true)
     h.remote.close()
+  })
+
+  it('hides excluded tools from discovery and refuses calls to them', async () => {
+    const h = await harness(false, ['inkbox_synthetic'])
+    h.descriptors.push({ ...h.descriptors[0]!, name: 'inkbox_kept' })
+    await h.prepare(1)
+    expect(await h.execute('inkbox_remote_tools', {})).toMatchObject({
+      value: { tools: [{ name: 'inkbox_kept' }] },
+    })
+    expect(await h.execute('inkbox_remote_tools', { name: 'inkbox_synthetic' })).toMatchObject({
+      value: { tools: [] },
+    })
+    const refused = await h.execute('inkbox_remote_call', {
+      name: 'inkbox_synthetic',
+      arguments: { text: 'Hello' },
+    })
+    expect(refused).toHaveProperty('isError', true)
+    expect(JSON.stringify(refused)).toContain('inkbox_synthetic is not available')
+    expect(h.approval).not.toHaveBeenCalled()
+    expect(h.calls).toHaveLength(0)
+    const kept = await h.execute('inkbox_remote_call', { name: 'inkbox_kept', arguments: { text: 'Hello' } })
+    expect(kept).toMatchObject({ isError: false, value: h.accepted })
   })
 
   it('respects Ask denial, incoming ownership and cancellation', async () => {

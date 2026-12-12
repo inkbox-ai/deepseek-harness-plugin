@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.11
+
+- Add `INKBOX_REMOTE_TOOLS_EXCLUDE`, a comma-separated list of remote Inkbox tool names to hide. `inkbox_remote_tools` leaves listed tools out, and `inkbox_remote_call` and the contact compatibility tools refuse them. Unset or empty keeps the full catalog.
+- When Inkbox refuses a model call for an account reason (`included_credits_unavailable`, `included_credits_exhausted`, `spending_limit_reached`, `model_capacity_reserved`, `customer_model_key_rejected` or `customer_credits_exhausted`), reply to the sender once with the matching message from the Inkbox SDK, saying the agent can't reply and what its owner needs to do. Previously the sender got no reply. An inbound A2A task fails with that message instead of the generic reason. The events still settle as failed, with `model_auth_failed` for a rejected key and `model_quota_exceeded` for every other reason. Other model failures still send no reply, and error text is never sent.
+- Require Inkbox SDK 0.7.54.
+
 ## 0.2.10
 
 - Handle `computer.created`, `computer.started`, `computer.stopped`, `computer.paused`, `computer.resumed`, `computer.failed` and `computer.deleted` events, delivered by a webhook subscription or as a hosted agent trigger. Each computer has its own session, keyed on `data.computer_id`, so repeat events for one computer share history and never join a contact's conversation. The turn names the event, computer ID, state and failure category under a new `computer` channel policy, and nothing is sent automatically. A computer event's turn that ends with an error is not recorded as replied, even when it produced partial text. `channelInstructions` accepts a `computer` key. Webhook subscriptions are unchanged.

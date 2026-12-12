@@ -168,7 +168,7 @@ export class RemoteTools {
       const catalog = await remote.refresh({ signal })
       if (signal.aborted || this.turns.get(agent) !== turn) return
       turn.remote = remote
-      turn.catalog = catalog
+      turn.catalog = catalog.filter((tool) => !this.runtime.config.remoteToolsExclude.includes(tool.name))
     } catch {
       // Existing local capabilities remain available; remote aliases fail closed.
     }
@@ -190,6 +190,8 @@ export class RemoteTools {
     const turn = this.current(exec)
     if (!exec.agent || !turn.remote || !exec.callId)
       throw new Error('Remote tools require a current native call identity')
+    if (this.runtime.config.remoteToolsExclude.includes(name))
+      throw new Error(`Inkbox tool ${name} is not available`)
     const agent = exec.agent
     if (!this.incoming(agent) && !this.runtime.config.autoApproveInkboxTools) {
       const result = await this.ctx.approval.request({
