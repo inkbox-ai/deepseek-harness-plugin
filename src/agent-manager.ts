@@ -11,7 +11,7 @@ import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { type SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { ResolvedConfig } from './config.js'
-import { classifyModelFailure, ModelTurnError } from './model-failure.js'
+import { classifyModelFailure, ModelTurnError, refusalReply } from './model-failure.js'
 import type { RouteRecord, StateStore } from './state.js'
 
 interface ManagedAgent {
@@ -173,7 +173,7 @@ export function turnFailure(events: readonly SessionEvent[], firstSeq: number): 
             later.type === 'turn/end' &&
             !['error', 'aborted', 'interrupted'].includes(later.data.reason.kind),
         )
-      if (!recovered) return new ModelTurnError(message, code)
+      if (!recovered) return new ModelTurnError(message, code, refusalReply(reason.error))
       continue
     }
     if (reason.kind === 'aborted' || reason.kind === 'interrupted')

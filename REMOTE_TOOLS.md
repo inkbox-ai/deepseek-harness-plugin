@@ -1,8 +1,7 @@
 # Remote tool behavior
 
-The plugin requires Inkbox SDK 0.7.38 or newer. Source development uses the immutable SDK revision in
-`pnpm-lock.yaml`; install it with `pnpm install --frozen-lockfile`. Published installations require the
-SDK release to be available first.
+The plugin requires Inkbox SDK 0.7.54 or newer. Run `pnpm install --frozen-lockfile` to install the
+published SDK version in `pnpm-lock.yaml`.
 
 The supported native runtime is DeepSeek Harness 0.1.1-rc.2. Its tool schema language cannot represent
 all JSON Schema constraints, so the plugin exposes two native tools: `inkbox_remote_tools` returns

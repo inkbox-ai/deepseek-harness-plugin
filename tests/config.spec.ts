@@ -42,6 +42,16 @@ describe('configuration', () => {
     })
   })
 
+  it('reads remote tool exclusions from the environment', () => {
+    for (const value of [undefined, '', ' , ']) {
+      vi.stubEnv('INKBOX_REMOTE_TOOLS_EXCLUDE', value)
+      expect(resolveConfig({}, '/tmp/dsh').remoteToolsExclude).toEqual([])
+    }
+    vi.stubEnv('INKBOX_REMOTE_TOOLS_EXCLUDE', ' inkbox_one , ,inkbox_two ')
+    expect(resolveConfig({}, '/tmp/dsh').remoteToolsExclude).toEqual(['inkbox_one', 'inkbox_two'])
+    vi.unstubAllEnvs()
+  })
+
   it('uses an explicit state directory exactly as configured', () => {
     expect(resolveConfig({ stateDir: '/tmp/custom-state' }, '/tmp/dsh').stateDir).toBe('/tmp/custom-state')
   })

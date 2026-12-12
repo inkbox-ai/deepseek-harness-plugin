@@ -4,6 +4,12 @@ import { classifyModelFailure } from '../src/model-failure.js'
 describe('classifyModelFailure', () => {
   it.each([
     [{ message: 'Insufficient Balance', code: 'QUOTA', status: 402 }, 'model_quota_exceeded'],
+    [{ message: 'model key invalid: customer_model_key_rejected', code: 'UNKNOWN' }, 'model_auth_failed'],
+    [
+      { message: '429 {"error":{"reason":"model_capacity_reserved"}}', code: 'RATE_LIMIT', status: 429 },
+      'model_quota_exceeded',
+    ],
+    [{ message: 'payment required: customer_credits_exhausted', code: 'UNKNOWN' }, 'model_quota_exceeded'],
     [{ message: 'You exceeded your current quota', code: 'RATE_LIMIT', status: 429 }, 'model_quota_exceeded'],
     [{ message: '{"error":{"code":"payment_required"}}', code: 'UNKNOWN' }, 'model_quota_exceeded'],
     [{ message: 'Your credit balance is too low', code: 'UNKNOWN', status: 400 }, 'model_quota_exceeded'],

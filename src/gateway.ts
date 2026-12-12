@@ -1031,7 +1031,11 @@ export class Gateway {
         active.phase = 'finishing'
         if (!active.abort.signal.aborted) {
           // A cancelled or shutdown-interrupted turn is not a failed task.
-          if (!this.closing && !(error instanceof TurnCancelledError)) await this.failOpenA2ATasks(a2aTasks)
+          if (!this.closing && !(error instanceof TurnCancelledError))
+            await this.failOpenA2ATasks(
+              a2aTasks,
+              error instanceof ModelTurnError ? error.refusalReply : undefined,
+            )
           throw error
         }
         response = ''
@@ -1091,6 +1095,21 @@ export class Gateway {
             else state.failed[event.eventId] = { code, at: Date.now() }
           })
         })
+        // An account refusal is answered once, best effort; its events keep their failure code.
+        const reply = error.refusalReply
+        const channel = active.target.channel
+        if (
+          reply &&
+          answered < active.events.length - 1 &&
+          channel !== 'none' &&
+          (channel !== 'slack' || this.config.slackEnabled)
+        ) {
+          try {
+            await (await this.prepareDelivery(active.target, reply))()
+          } catch (sendError) {
+            this.log.warn('[inkbox] could not send the refusal reply', sendError)
+          }
+        }
       }
     } finally {
       if (queue.active === active) queue.active = undefined
@@ -1102,14 +1121,14 @@ export class Gateway {
   }
 
   /** A failed run fails its inbound tasks unless they were already settled or are waiting on the caller. */
-  private async failOpenA2ATasks(taskIds: ReadonlySet<string>): Promise<void> {
+  private async failOpenA2ATasks(taskIds: ReadonlySet<string>, reply?: string): Promise<void> {
     for (const taskId of taskIds) {
       try {
         const identity = this.identity
         if (identity === undefined) return
         const task = await identity.a2aTask(taskId)
         if (task.state !== 'submitted' && task.state !== 'working') continue
-        await identity.a2aReply(taskId, { intent: 'fail', text: A2A_RUN_FAILED_REASON })
+        await identity.a2aReply(taskId, { intent: 'fail', text: reply ?? A2A_RUN_FAILED_REASON })
       } catch (error) {
         this.log.warn('[inkbox] could not fail A2A task after a failed run', error)
       }

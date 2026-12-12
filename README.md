@@ -119,6 +119,10 @@ verified incoming communication uses its own delivery context.
 automatic reply. Unconfirmed sends remain uncertain instead of being sent again automatically.
 See [remote tool behavior](REMOTE_TOOLS.md) for retained local capabilities and recovery details.
 
+To hide remote tools, set `INKBOX_REMOTE_TOOLS_EXCLUDE` in the gateway's environment to a comma-separated
+list of tool names. `inkbox_remote_tools` leaves them out, and `inkbox_remote_call` and the contact
+compatibility tools refuse them. Unset or empty keeps the full catalog.
+
 ## Setup Wizard
 
 `inkbox-deepseek setup` walks through the complete Inkbox configuration:

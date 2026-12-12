@@ -4,16 +4,13 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
-overrides:
-  '@inkbox/sdk': github:inkbox-ai/inkbox#dbcc15ccd2304e6104e6dd5286155d923698294e&path:/sdk/typescript
-
 importers:
 
   .:
     dependencies:
       '@inkbox/sdk':
-        specifier: github:inkbox-ai/inkbox#dbcc15ccd2304e6104e6dd5286155d923698294e&path:/sdk/typescript
-        version: https://codeload.github.com/inkbox-ai/inkbox/tar.gz/dbcc15ccd2304e6104e6dd5286155d923698294e#path:/sdk/typescript
+        specifier: '>=0.7.54 <1.0.0'
+        version: 0.7.54
       commander:
         specifier: ^15.0.0
         version: 15.0.0
@@ -459,9 +456,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@inkbox/sdk@https://codeload.github.com/inkbox-ai/inkbox/tar.gz/dbcc15ccd2304e6104e6dd5286155d923698294e#path:/sdk/typescript':
-    resolution: {path: /sdk/typescript, tarball: https://codeload.github.com/inkbox-ai/inkbox/tar.gz/dbcc15ccd2304e6104e6dd5286155d923698294e}
-    version: 0.7.41
+  '@inkbox/sdk@0.7.54':
+    resolution: {integrity: sha512-myYJtMFFy3Sr4EJt+VSK+qcN/Yet7naYKfiphBTR5/QGle1aK0zUQ8ztJf2f+7yuojA6/6gj7+wrq56Bg4gAVQ==}
     engines: {node: '>=22'}
 
   '@jridgewell/sourcemap-codec@1.5.5':
@@ -1255,7 +1251,7 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@inkbox/sdk@https://codeload.github.com/inkbox-ai/inkbox/tar.gz/dbcc15ccd2304e6104e6dd5286155d923698294e#path:/sdk/typescript':
+  '@inkbox/sdk@0.7.54':
     dependencies:
       '@peculiar/x509': 2.0.0
       ajv: 8.20.0
