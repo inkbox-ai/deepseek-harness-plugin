@@ -831,6 +831,44 @@ describe('gateway lifecycle and delivery', () => {
       await gateway.close()
     })
 
+    async function refusedA2ARun(error: Record<string, unknown>) {
+      const { gateway, identity } = await a2aHarness('working')
+      const agent = {
+        session: {
+          id: 'session',
+          seq: 0,
+          events: [{ seq: 0, type: 'turn/end', data: { reason: { kind: 'error', error } } }],
+        },
+        whenIdle: vi.fn(async () => {}),
+        followup: vi.fn(),
+        cancel: vi.fn(),
+      }
+      // The real run and turn-failure classification; only the harness agent is synthetic.
+      ;(gateway.agents as unknown as { ctx: Record<string, unknown> }).ctx.sessions = {
+        flush: vi.fn(async () => {}),
+      }
+      vi.spyOn(gateway.agents, 'get').mockResolvedValue(agent as never)
+      expect((await gateway.handleRequest(a2a('event-a2a-refused-run'))).status).toBe(202)
+      await vi.waitFor(() => expect(identity.a2aReply).toHaveBeenCalledOnce())
+      await gateway.close()
+      return identity.a2aReply?.mock.calls
+    }
+
+    it.each(REFUSAL_REASONS)(
+      'fails a task with the Inkbox reply when the run was refused (%s)',
+      async (reason) => {
+        expect(await refusedA2ARun(refusedTurnError(reason))).toEqual([
+          ['task-1', { intent: 'fail', text: MODEL_REFUSAL_REPLIES[reason] }],
+        ])
+      },
+    )
+
+    it('keeps the generic reason when the run hit a rate limit', async () => {
+      expect(
+        await refusedA2ARun({ message: 'Rate limit reached for requests', code: 'RATE_LIMIT', status: 429 }),
+      ).toEqual([['task-1', { intent: 'fail', text: A2A_RUN_FAILED_REASON }]])
+    })
+
     it.each(['completed', 'failed', 'canceled', 'input_required'])(
       'leaves a %s task unchanged when the run fails',
       async (state) => {
