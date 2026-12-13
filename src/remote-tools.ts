@@ -26,6 +26,15 @@ const output = {
   render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: JSON.stringify(value) }],
 }
 
+// Harness spills results over 50,000 bytes. With SDK names capped at 128 ASCII
+// bytes, 32 summaries fit even if JSON needs six bytes per description character.
+const pageSize = 32
+function summarize({ name, description }: Descriptor) {
+  if (typeof description !== 'string') return { name }
+  const preview = Array.from(description).slice(0, 160).join('')
+  return { name, description: preview === description ? preview : `${preview}…` }
+}
+
 export class RemoteTools {
   private readonly turns = new WeakMap<Agent, Turn>()
   private readonly dispose: (() => void)[] = []
@@ -55,7 +64,7 @@ export class RemoteTools {
         defineTool({
           name: 'inkbox_remote_tools',
           description:
-            'Read the current Inkbox tool catalog, including full JSON schemas and annotations. Read a tool before calling it. New tools are available without a plugin update.',
+            'List Inkbox tool names and short descriptions. Follow next_offset as offset until null. Before calling a tool, pass its exact name here to read its full JSON schema and annotations.',
           parameters: {
             name: { type: 'string', description: 'Optional exact tool name.' },
             offset: { type: 'integer', description: 'Catalog offset, starting at zero.' },
@@ -69,10 +78,11 @@ export class RemoteTools {
               throw new Error('Invalid catalog offset')
             const tools = args.name
               ? turn.catalog.filter((tool) => tool.name === args.name)
-              : turn.catalog.slice(offset, offset + 32)
+              : turn.catalog.slice(offset, offset + pageSize).map(summarize)
             return {
               tools,
-              next_offset: !args.name && offset + 32 < turn.catalog.length ? offset + 32 : null,
+              next_offset:
+                !args.name && offset + tools.length < turn.catalog.length ? offset + tools.length : null,
             } as unknown as JsonValue
           },
         }),

@@ -110,7 +110,8 @@ and routes inbound email, SMS, iMessage, calls, and A2A events into persistent D
 ## Remote tools
 
 Claimed identities discover the current Inkbox MCP catalog at the start of each native turn.
-Use `inkbox_remote_tools` to read full schemas and `inkbox_remote_call` to execute a discovered tool.
+Use `inkbox_remote_tools` to list names and short descriptions. Pass `next_offset` as `offset` for the next page.
+Call `inkbox_remote_tools` with the exact `name` for the full schema before executing it with `inkbox_remote_call`.
 Notes, mailbox reads and forwarding, call history, and contact rules are reached this way.
 Catalog changes do not require a plugin update. Native approval still applies to interactive turns;
 verified incoming communication uses its own delivery context.

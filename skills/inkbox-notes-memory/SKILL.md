@@ -10,7 +10,7 @@ Inkbox notes are persistent records scoped by the configured identity's access. 
 
 ## Tool availability
 
-1. Call `inkbox_remote_tools` and find the note tools (list, get, create, update, delete). Read a tool's schema before calling it.
+1. Call `inkbox_remote_tools` with the exact `name` (for example, `inkbox_note_create` to save a note) to read its schema. To discover names, omit `name` and follow `next_offset` as `offset` until you find the tool or reach a null offset.
 2. Call the selected tool with `inkbox_remote_call`, passing its exact name and arguments that match the schema.
 3. If `inkbox_remote_tools` reports that remote tools are unavailable, or the catalog has no note tool, say that Inkbox notes cannot be managed from this installation. Do not claim a note was saved.
 

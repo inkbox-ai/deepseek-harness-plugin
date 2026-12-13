@@ -4,8 +4,10 @@ The plugin requires Inkbox SDK 0.7.54 or newer. Run `pnpm install --frozen-lockf
 published SDK version in `pnpm-lock.yaml`.
 
 The supported native runtime is DeepSeek Harness 0.1.1-rc.2. Its tool schema language cannot represent
-all JSON Schema constraints, so the plugin exposes two native tools: `inkbox_remote_tools` returns
-complete descriptors in bounded pages, and `inkbox_remote_call` submits arguments to the selected tool.
+all JSON Schema constraints, so the plugin exposes two native tools. `inkbox_remote_tools` lists up to
+32 names and short descriptions per page. Pass `next_offset` as `offset` until it is null. Supplying an
+exact `name` returns the full descriptor, including schemas and annotations. `inkbox_remote_call`
+submits arguments to the selected tool.
 The SDK validates the full input schema and returns the complete MCP result, including structured
 content and annotations. Discovery runs before the first model step of each turn. A running turn keeps
 its catalog until completion; additions, changes and removals appear on the next turn.
