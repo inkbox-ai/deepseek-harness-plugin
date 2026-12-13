@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.12
+
+- Keep every tool name visible in large Inkbox catalogs. `inkbox_remote_tools` now lists names and short descriptions, and returns the full schema and annotations when given an exact name. This prevents DeepSeek Harness from hiding tools such as `inkbox_note_create` in the middle of an oversized results page.
+
 ## 0.2.11
 
 - Hosted agents can call `inkbox_schedule_create` directly. They are instructed to confirm reminders only after receiving a schedule ID.

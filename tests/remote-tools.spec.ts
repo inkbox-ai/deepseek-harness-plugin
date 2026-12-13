@@ -95,7 +95,7 @@ describe('native remote tool relay', () => {
   it('preserves complete schemas/results and observes add/change/remove between turns', async () => {
     const h = await harness()
     await h.prepare(1)
-    const listed = await h.execute('inkbox_remote_tools', {})
+    const listed = await h.execute('inkbox_remote_tools', { name: 'inkbox_synthetic' })
     expect(listed).toMatchObject({ isError: false, value: { tools: h.descriptors } })
     const result = await h.execute('inkbox_remote_call', {
       name: 'inkbox_synthetic',
@@ -141,6 +141,44 @@ describe('native remote tool relay', () => {
     expect(
       await h.execute('inkbox_remote_call', { name: 'inkbox_synthetic', arguments: { text: 'Hello' } }),
     ).toHaveProperty('isError', true)
+    h.remote.close()
+  })
+
+  it('keeps every name inline across large pages and returns full descriptors by name', async () => {
+    const h = await harness()
+    const [template] = h.descriptors
+    if (!template) throw new Error('Missing test descriptor')
+    const name = 'inkbox_note_create'
+    const catalog = Array.from({ length: 65 }, (_, i) => ({
+      ...template,
+      name: i === 48 ? name : `inkbox_tool_${i}`,
+      description: i < 32 ? '\u0001'.repeat(800) : 'Save a note. 📝'.repeat(200),
+    }))
+    h.descriptors.splice(0, 1, ...catalog)
+    const oldPage = Buffer.from(JSON.stringify({ tools: catalog.slice(32, 64), next_offset: 64 }))
+    const position = oldPage.indexOf(name)
+    expect(position).toBeGreaterThan(25_000)
+    expect(oldPage.length - position - name.length).toBeGreaterThan(25_000)
+    await h.prepare(1)
+
+    for (const [offset, next] of [
+      [0, 32],
+      [32, 64],
+      [64, null],
+    ] as const) {
+      const page = await h.execute('inkbox_remote_tools', { offset })
+      const text = JSON.stringify(page.value)
+      expect(page.content).toEqual([{ type: 'text', text }])
+      expect(Buffer.byteLength(text)).toBeLessThan(50_000)
+      expect(page.value).toMatchObject({
+        tools: catalog.slice(offset, offset + 32).map(({ name }) => ({ name })),
+        next_offset: next,
+      })
+      expect(text).not.toContain('inputSchema')
+    }
+    const detail = await h.execute('inkbox_remote_tools', { name })
+    expect(detail.value).toEqual({ tools: [catalog[48]], next_offset: null })
+    expect(detail.content).toEqual([{ type: 'text', text: JSON.stringify(detail.value) }])
     h.remote.close()
   })
 
