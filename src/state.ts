@@ -8,9 +8,11 @@ import type { ReplyTarget } from './routing.js'
 export interface RouteRecord {
   sessionId: string
   created: boolean
+  replies?: Record<string, string>
 }
 
 export interface PendingDelivery {
+  nativeReply?: { routeKey: string; messageId: string }
   state?: 'ready' | 'submitted' | 'uncertain' | 'rejected' | 'quarantined'
   eventIds: string[]
   target: ReplyTarget
@@ -35,6 +37,7 @@ export interface GatewayState {
   version: 1
   routingKey: string
   routes: Record<string, RouteRecord>
+  conversationEvents: Record<string, string>
   seen: Record<string, number>
   replied: Record<string, number>
   failed: Record<string, FailedEvent>
@@ -49,6 +52,7 @@ function freshState(): GatewayState {
     version: 1,
     routingKey: randomBytes(32).toString('base64url'),
     routes: {},
+    conversationEvents: {},
     seen: {},
     replied: {},
     failed: {},
@@ -67,6 +71,7 @@ function validate(value: unknown): GatewayState {
     version: 1,
     routingKey: raw.routingKey,
     routes: raw.routes && typeof raw.routes === 'object' ? raw.routes : {},
+    conversationEvents: raw.conversationEvents ?? {},
     seen: raw.seen && typeof raw.seen === 'object' ? raw.seen : {},
     replied: raw.replied && typeof raw.replied === 'object' ? raw.replied : {},
     failed: validateFailed(raw.failed),
@@ -195,7 +200,8 @@ export class StateStore {
 function prune(state: GatewayState, now: number): void {
   const cutoff = now - EMPTY_AGE_MS
   for (const table of [state.seen, state.replied]) {
-    for (const [key, timestamp] of Object.entries(table)) if (timestamp < cutoff) delete table[key]
+    for (const [key, timestamp] of Object.entries(table))
+      if (timestamp < cutoff && !state.conversationEvents[key]) delete table[key]
   }
   for (const [key, failure] of Object.entries(state.failed)) if (failure.at < cutoff) delete state.failed[key]
   for (const [key, receipt] of Object.entries(state.slackStops))

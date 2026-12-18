@@ -1,10 +1,11 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
+import type { LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { AskUserQuestionAnswer, AskUserQuestionRequest } from '@deepseek-ai/dsh-user-questions'
 import { type AgentIdentity, type Inkbox, InkboxAPIError } from '@inkbox/sdk'
@@ -17,6 +18,13 @@ import {
 import { AgentManager, TurnCancelledError } from './agent-manager.js'
 import { renderChannelEvent, resolveChannelInstruction } from './channel-instructions.js'
 import type { ResolvedConfig } from './config.js'
+import { type ConversationRuntime, InvalidConversation, persistentTurn } from './conversation.js'
+import {
+  type ConversationInput,
+  conversationEvent,
+  conversationRoute,
+  NativeConversationRuntime,
+} from './conversation-runtime.js'
 import { toIMessagePlainText } from './imessage.js'
 import {
   INBOUND_FILES_SWEEP_MS,
@@ -134,6 +142,8 @@ export class Gateway {
   private client: Inkbox | undefined
   private signingKey: string | undefined
   private githubWebhookSecret: string | undefined
+  conversationRuntime?: ConversationRuntime
+  private readonly conversationTurns = new Set<string>()
   private closing = false
   private voiceNotes: VoiceNoteInbox | undefined
   private slackConnection: Exclude<SlackStatus, 'disabled'> = 'unverified'
@@ -172,6 +182,36 @@ export class Gateway {
     // In the home directory so a sandboxed agent can read it even when the state directory is elsewhere.
     this.inboundFiles = join(homedir(), '.inkbox', 'inbound', 'events')
     this.agents = new AgentManager(ctx, config, this.state)
+  }
+
+  /** Register the host's native adapter once, before enabling conversation delivery. */
+  registerConversationAdapter(provider: string, adapter: LlmAdapter) {
+    if (this.conversationRuntime || !this.ctx.get('sessionPersistence'))
+      throw new Error('Conversation registration unavailable')
+    const runtime = new NativeConversationRuntime(
+      this.ctx,
+      this.agents,
+      this.state,
+      this.config,
+      provider,
+      async (event, input) => {
+        const queue: Queue = { buffered: [event], timer: undefined, active: undefined }
+        this.queues.set(event.routeKey, queue)
+        this.latestTargets.set(event.routeKey, event.target)
+        try {
+          await this.runBatch(event.routeKey, queue, input)
+        } finally {
+          this.queues.delete(event.routeKey)
+          this.latestTargets.delete(event.routeKey)
+        }
+      },
+    )
+    const unregister = this.ctx.llm.registerAdapter([provider], runtime.adapter(adapter))
+    this.conversationRuntime = runtime
+    return () => {
+      if (this.conversationRuntime === runtime) delete this.conversationRuntime
+      unregister()
+    }
   }
 
   async initialize(): Promise<void> {
@@ -273,6 +313,11 @@ export class Gateway {
     if (authenticated.outcome === 'invalid') return new Response(authenticated.detail, { status: 401 })
     if (authenticated.outcome === 'unavailable') return new Response(authenticated.detail, { status: 503 })
     if (authenticated.outcome === 'ignored') return new Response(authenticated.detail, { status: 202 })
+    const delivery = authenticated.payload.hosted_delivery
+    if (delivery && typeof delivery === 'object' && 'conversation' in delivery) {
+      if (authenticated.source !== 'inkbox') return new Response('Invalid delivery source', { status: 401 })
+      if (!this.conversationRuntime) return new Response('Conversation support unavailable', { status: 503 })
+    }
     // Refused before any host admission: retrying a malformed event cannot succeed.
     if (
       authenticated.source === 'inkbox' &&
@@ -294,6 +339,15 @@ export class Gateway {
     if (this.closing) {
       if (resolvedVoiceNote) throw new VoiceNoteNotAdmitted('Gateway is stopping')
       return new Response('Gateway is stopping', { status: 503 })
+    }
+    const delivery = payload.hosted_delivery
+    if (delivery !== undefined) {
+      if (!delivery || typeof delivery !== 'object' || Array.isArray(delivery))
+        return new Response('Invalid delivery', { status: 409 })
+      if ('conversation' in delivery) {
+        if (source !== 'inkbox') return new Response('Invalid delivery source', { status: 401 })
+        return this.dispatchConversation(payload, arrival)
+      }
     }
     if (payload.event_type === 'inbound.received')
       return source === 'inkbox' && this.localDelivery
@@ -345,6 +399,61 @@ export class Gateway {
       throw error
     }
     await this.accept(routed, arrival)
+    return new Response('Accepted', { status: 202 })
+  }
+
+  private async dispatchConversation(payload: Record<string, unknown>, arrival: number): Promise<Response> {
+    const runtime = this.conversationRuntime
+    let turn: Awaited<ReturnType<typeof persistentTurn>>
+    try {
+      turn = await persistentTurn(payload, this.identity?.id, process.env.INKBOX_HOSTED_ACTIVATION_ID)
+    } catch (error) {
+      return new Response('Conversation unavailable', {
+        status: error instanceof InvalidConversation ? 409 : 503,
+      })
+    }
+    if (!runtime || this.closing) return new Response('Conversation unavailable', { status: 503 })
+    const id = turn.id
+    const native = runtime instanceof NativeConversationRuntime
+    const event = native ? conversationEvent(turn.live, this.state.snapshot().routingKey) : undefined
+    if (native && (!event || turn.liveIds.length !== 1 || event.messageId !== turn.liveIds[0]))
+      return new Response('Conversation channel unavailable', { status: 503 })
+    const source = createHash('sha256')
+      .update(JSON.stringify([this.identity?.id, turn.channel, turn.liveIds]))
+      .digest('hex')
+    const accepted = await this.state.mutate((state) => {
+      if (state.seen[id] !== undefined || Object.hasOwn(state.conversationEvents, id)) return false
+      if (Object.values(state.conversationEvents).includes(source)) return false
+      state.conversationEvents[id] = source
+      state.seen[id] = Date.now()
+      return true
+    })
+    if (!accepted) return new Response('Duplicate', { status: 200 })
+    if (
+      event &&
+      this.prompts.tryConsume(conversationRoute(turn.key), event, event.replyText.trim(), arrival)
+    ) {
+      await this.state.mutate((state) => {
+        state.replied[id] = Date.now()
+      })
+      return new Response('Accepted', { status: 202 })
+    }
+    this.conversationTurns.add(id)
+    const run = async () => {
+      try {
+        await turn.run(runtime)
+        if (native) return // The delivery queue owns the reply receipt.
+        await this.state.mutate((state) => {
+          state.replied[id] = Date.now()
+        })
+      } catch {
+        // Preserve an uncertain receipt if the host might have submitted the turn.
+        this.log.warn('[inkbox] conversation outcome unavailable')
+      } finally {
+        this.conversationTurns.delete(id)
+      }
+    }
+    this.track(run())
     return new Response('Accepted', { status: 202 })
   }
 
@@ -877,6 +986,7 @@ export class Gateway {
     | { state: 'failed'; code: ModelFailureCode } {
     const state = this.state.snapshot()
     if (state.replied[eventId] !== undefined) return 'completed'
+    if (this.conversationTurns.has(eventId)) return 'pending'
     const failure = state.failed[eventId]
     if (failure !== undefined) return { state: 'failed', code: failure.code }
     for (const [id, delivery] of Object.entries(state.deliveries)) {
@@ -895,6 +1005,7 @@ export class Gateway {
   }
 
   async quarantineDelivery(eventId: string): Promise<void> {
+    if (this.conversationTurns.has(eventId)) throw new Error('Delivery still has active work')
     if (
       [...this.queues.values()].some(
         (queue) =>
@@ -997,7 +1108,7 @@ export class Gateway {
     }, this.config.batchWindowMs)
   }
 
-  private async runBatch(routeKey: string, queue: Queue): Promise<void> {
+  private async runBatch(routeKey: string, queue: Queue, conversation?: ConversationInput): Promise<void> {
     if (this.closing || queue.active !== undefined || queue.buffered.length === 0) return
     // Each Slack message runs as its own turn, owned by its sender.
     const slackAt = queue.buffered.findIndex((event) => event.channel === 'slack')
@@ -1013,18 +1124,27 @@ export class Gateway {
     }
     queue.active = active
     try {
-      const prompt = events.map((event) => renderChannelEvent(event, this.config)).join('\n\n')
       const a2aTasks = new Set(events.flatMap((event) => (event.a2aTaskId ? [event.a2aTaskId] : [])))
       // A2A tasks and computer events settle only on a successful turn, never on partial text.
       const strict = a2aTasks.size > 0 || events.some((event) => event.channel === 'computer')
       let response: string
       try {
-        response = (
-          await this.agents.run(routeKey, prompt, {
-            signal: active.abort.signal,
-            ...(strict ? { failOnError: true } : {}),
-          })
-        ).trim()
+        const signal = active.abort.signal
+        const result = conversation
+          ? await this.agents.runMessage(routeKey, conversation.message, {
+              signal,
+              failOnError: true,
+              requireEmptyInbox: true,
+            })
+          : await this.agents.run(
+              routeKey,
+              events.map((event) => renderChannelEvent(event, this.config)).join('\n\n'),
+              {
+                signal,
+                ...(strict ? { failOnError: true } : {}),
+              },
+            )
+        response = result.trim()
         // Nothing more is steered into a run that has ended; new messages start the next batch.
         active.phase = 'finishing'
       } catch (error) {
@@ -1048,6 +1168,7 @@ export class Gateway {
         })
         return
       }
+      const nativeReplyId = conversation?.replyId()
       const source = active.events.at(-1)
       const terminal = this.runtime.remoteTools && source ? await replyState(this.runtime, source) : 'none'
       if (terminal === 'uncertain') return
@@ -1063,6 +1184,7 @@ export class Gateway {
         await this.state.mutate((state) => {
           state.deliveries[deliveryId] = {
             state: 'ready',
+            ...(nativeReplyId ? { nativeReply: { routeKey, messageId: nativeReplyId } } : {}),
             eventIds,
             target: active.target,
             response,
@@ -1078,7 +1200,8 @@ export class Gateway {
       }
     } catch (error) {
       this.stopTypingForEvents(active.events)
-      this.log.error('[inkbox] inbound turn failed', error)
+      if (conversation) this.log.warn('[inkbox] conversation outcome unavailable')
+      else this.log.error('[inkbox] inbound turn failed', error)
       if (error instanceof ModelTurnError) {
         const { code } = error
         // A reply sent before the refusal settles its event, and the events batched before it, as
@@ -1135,36 +1258,37 @@ export class Gateway {
     }
   }
 
-  private async deliver(target: ReplyTarget, response: string): Promise<void> {
+  private async deliver(target: ReplyTarget, response: string): Promise<string | undefined> {
     const identity = this.identity
     if (identity === undefined) throw new Error('Gateway identity is unavailable')
     switch (target.channel) {
       case 'email':
-        await identity.sendEmail({
-          to: [target.to],
-          subject: target.subject,
-          bodyText: response,
-          ...(target.inReplyToMessageId ? { inReplyToMessageId: target.inReplyToMessageId } : {}),
-        })
-        return
+        return (
+          await identity.sendEmail({
+            to: [target.to],
+            subject: target.subject,
+            bodyText: response,
+            ...(target.inReplyToMessageId ? { inReplyToMessageId: target.inReplyToMessageId } : {}),
+          })
+        )?.id
       case 'sms':
         if (target.conversationId !== undefined)
-          await identity.sendText({ conversationId: target.conversationId, text: response })
+          return (await identity.sendText({ conversationId: target.conversationId, text: response }))?.id
         else if (target.to !== undefined) await identity.sendText({ to: target.to, text: response })
         else throw new Error('SMS reply target is missing both conversation and recipient')
         return
       case 'imessage': {
         const text = toIMessagePlainText(response)
         if (!text) return
-        await identity.sendIMessage({
-          conversationId: target.conversationId,
-          text,
-        })
-        return
+        return (
+          await identity.sendIMessage({
+            conversationId: target.conversationId,
+            text,
+          })
+        )?.id
       }
       case 'whatsapp':
-        await identity.sendWhatsApp({ conversationId: target.conversationId, text: response })
-        return
+        return (await identity.sendWhatsApp({ conversationId: target.conversationId, text: response }))?.id
       case 'slack':
         if (this.client === undefined) throw new Error('Gateway client is unavailable')
         await sendSlackReply(this.client, target, response)
@@ -1237,7 +1361,7 @@ export class Gateway {
     if (pending.target.channel === 'slack' && !this.config.slackEnabled) return
     this.activeDeliveries.add(deliveryId)
     try {
-      let send: () => Promise<void>
+      let send: () => Promise<string | undefined>
       try {
         send = await this.prepareDelivery(pending.target, pending.response)
       } catch (error) {
@@ -1266,11 +1390,18 @@ export class Gateway {
         const current = state.deliveries[deliveryId]
         if (current) current.state = 'submitted'
       })
-      await send()
+      const sentId = await send()
       await this.state.mutate((state) => {
         const current = state.deliveries[deliveryId]
         if (current === undefined) return
         const now = Date.now()
+        if (sentId && current.nativeReply) {
+          const route = state.routes[current.nativeReply.routeKey]
+          if (route) {
+            route.replies ??= {}
+            route.replies[current.nativeReply.messageId] = sentId
+          }
+        }
         for (const eventId of current.eventIds) state.replied[eventId] = now
         delete state.deliveries[deliveryId]
       })
@@ -1302,12 +1433,16 @@ export class Gateway {
   }
 
   /** Checks that must pass before a reply is marked submitted; the returned function sends it. */
-  private async prepareDelivery(target: ReplyTarget, response: string): Promise<() => Promise<void>> {
+  private async prepareDelivery(
+    target: ReplyTarget,
+    response: string,
+  ): Promise<() => Promise<string | undefined>> {
     if (target.channel !== 'slack') return () => this.deliver(target, response)
     if (this.client === undefined) throw new Error('Gateway client is unavailable')
     const send = await prepareSlackReply(this.client, target, response)
     return async () => {
       await send()
+      return undefined
     }
   }
 

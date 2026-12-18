@@ -8,7 +8,7 @@ import {
   type ModelSelectionRef,
 } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { type SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { ResolvedConfig } from './config.js'
 import { classifyModelFailure, ModelTurnError, refusalReply } from './model-failure.js'
@@ -78,17 +78,28 @@ export class AgentManager {
     prompt: string,
     options: { failOnError?: boolean; signal?: AbortSignal } = {},
   ): Promise<string> {
-    const { signal } = options
-    const agent = await this.get(routeKey)
-    await agent.whenIdle()
-    signal?.throwIfAborted()
-    const firstSeq = agent.session.seq
-    agent.followup(
+    return this.runMessage(
+      routeKey,
       createUserMessage({
         content: [{ type: 'text', text: prompt }],
         source: { kind: 'plugin', plugin: 'inkbox' },
       }),
+      options,
     )
+  }
+
+  async runMessage(
+    routeKey: string,
+    input: UserMessage,
+    options: { failOnError?: boolean; signal?: AbortSignal; requireEmptyInbox?: boolean },
+  ): Promise<string> {
+    const { signal } = options
+    const agent = await this.get(routeKey)
+    await agent.whenIdle()
+    signal?.throwIfAborted()
+    if (options.requireEmptyInbox && agent.inbox.hasPending) throw new Error('Conversation has pending input')
+    const firstSeq = agent.session.seq
+    agent.followup(input)
     const cancel = () => agent.cancel({ kind: 'hook', reason: 'inkbox turn aborted' })
     signal?.addEventListener('abort', cancel, { once: true })
     try {
