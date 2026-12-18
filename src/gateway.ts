@@ -22,7 +22,6 @@ import { type ConversationRuntime, InvalidConversation, persistentTurn } from '.
 import {
   type ConversationInput,
   conversationEvent,
-  conversationRoute,
   NativeConversationRuntime,
 } from './conversation-runtime.js'
 import { toIMessagePlainText } from './imessage.js'
@@ -82,6 +81,7 @@ import {
 import { authenticateWebhook } from './webhook-providers.js'
 
 interface Queue {
+  preparing?: boolean
   buffered: RoutedEvent[]
   timer: ReturnType<typeof setTimeout> | undefined
   active:
@@ -147,6 +147,7 @@ export class Gateway {
   private closing = false
   private voiceNotes: VoiceNoteInbox | undefined
   private slackConnection: Exclude<SlackStatus, 'disabled'> = 'unverified'
+  private readonly hydrated = new WeakMap<RoutedEvent, () => Promise<void>>()
   private readonly queues = new Map<string, Queue>()
   private readonly latestTargets = new Map<string, ReplyTarget>()
   private readonly prompts = new PendingPrompts()
@@ -195,15 +196,14 @@ export class Gateway {
       this.config,
       provider,
       async (event, input) => {
-        const queue: Queue = { buffered: [event], timer: undefined, active: undefined }
-        this.queues.set(event.routeKey, queue)
-        this.latestTargets.set(event.routeKey, event.target)
-        try {
-          await this.runBatch(event.routeKey, queue, input)
-        } finally {
-          this.queues.delete(event.routeKey)
-          this.latestTargets.delete(event.routeKey)
+        const queue = this.queues.get(event.routeKey) ?? { buffered: [], timer: undefined, active: undefined }
+        if (!queue.preparing) {
+          if (queue.active || queue.buffered.length) throw new Error('Conversation route busy')
+          this.queues.set(event.routeKey, queue)
+          queue.buffered.push(event)
         }
+        this.latestTargets.set(event.routeKey, event.target)
+        await this.runBatch(event.routeKey, queue, input)
       },
     )
     const unregister = this.ctx.llm.registerAdapter([provider], runtime.adapter(adapter))
@@ -317,6 +317,23 @@ export class Gateway {
     if (delivery && typeof delivery === 'object' && 'conversation' in delivery) {
       if (authenticated.source !== 'inkbox') return new Response('Invalid delivery source', { status: 401 })
       if (!this.conversationRuntime) return new Response('Conversation support unavailable', { status: 503 })
+      // Validate the native route before a hosted inbox can acknowledge this delivery.
+      if (this.conversationRuntime instanceof NativeConversationRuntime) {
+        try {
+          const turn = await persistentTurn(
+            authenticated.payload,
+            this.identity?.id,
+            process.env.INKBOX_HOSTED_ACTIVATION_ID,
+          )
+          const event = conversationEvent(turn.live, this.state.snapshot().routingKey)
+          if (!event || turn.liveIds.length !== 1 || event.messageId !== turn.liveIds[0])
+            return new Response('Conversation channel unavailable', { status: 409 })
+        } catch (error) {
+          return new Response('Conversation unavailable', {
+            status: error instanceof InvalidConversation ? 409 : 503,
+          })
+        }
+      }
     }
     // Refused before any host admission: retrying a malformed event cannot succeed.
     if (
@@ -423,26 +440,22 @@ export class Gateway {
       .digest('hex')
     const accepted = await this.state.mutate((state) => {
       if (state.seen[id] !== undefined || Object.hasOwn(state.conversationEvents, id)) return false
-      if (Object.values(state.conversationEvents).includes(source)) return false
+      if (Object.hasOwn(state.conversationSources, source)) return false
+      state.conversationSources[source] = id
       state.conversationEvents[id] = source
       state.seen[id] = Date.now()
       return true
     })
     if (!accepted) return new Response('Duplicate', { status: 200 })
-    if (
-      event &&
-      this.prompts.tryConsume(conversationRoute(turn.key), event, event.replyText.trim(), arrival)
-    ) {
-      await this.state.mutate((state) => {
-        state.replied[id] = Date.now()
-      })
+    if (event) {
+      this.hydrated.set(event, () => turn.run(runtime, event.routeKey))
+      await this.accept(event, arrival)
       return new Response('Accepted', { status: 202 })
     }
     this.conversationTurns.add(id)
     const run = async () => {
       try {
         await turn.run(runtime)
-        if (native) return // The delivery queue owns the reply receipt.
         await this.state.mutate((state) => {
           state.replied[id] = Date.now()
         })
@@ -1090,7 +1103,13 @@ export class Gateway {
     this.queues.set(event.routeKey, queue)
     if (event.typingConversationId) this.startTyping(event.typingConversationId)
     // A Slack message is its own turn, and nothing is steered into a Slack-owned turn.
-    if (queue.active?.phase === 'generating' && event.channel !== 'slack' && !slackOwned(queue.active)) {
+    if (
+      !this.hydrated.has(event) &&
+      !queue.preparing &&
+      queue.active?.phase === 'generating' &&
+      event.channel !== 'slack' &&
+      !slackOwned(queue.active)
+    ) {
       queue.active.events.push(event)
       queue.active.target = event.target
       const task = this.agents
@@ -1101,6 +1120,11 @@ export class Gateway {
     }
     queue.buffered.push(event)
     if (queue.timer !== undefined) clearTimeout(queue.timer)
+    if (this.hydrated.has(event)) {
+      queue.timer = undefined
+      this.track(this.runBatch(event.routeKey, queue))
+      return
+    }
     queue.timer = setTimeout(() => {
       queue.timer = undefined
       const task = this.runBatch(event.routeKey, queue)
@@ -1110,8 +1134,28 @@ export class Gateway {
 
   private async runBatch(routeKey: string, queue: Queue, conversation?: ConversationInput): Promise<void> {
     if (this.closing || queue.active !== undefined || queue.buffered.length === 0) return
-    // Each Slack message runs as its own turn, owned by its sender.
-    const slackAt = queue.buffered.findIndex((event) => event.channel === 'slack')
+    // The route and prompt waiter are shared. A hydrated message owns one whole turn.
+    if (!conversation) {
+      if (queue.preparing) return
+      const first = queue.buffered[0]
+      const prepare = first && this.hydrated.get(first)
+      if (first && prepare) {
+        queue.preparing = true
+        try {
+          await prepare()
+        } catch {
+          this.log.warn('[inkbox] conversation outcome unavailable')
+        } finally {
+          if (queue.buffered[0] === first) queue.buffered.shift()
+          queue.preparing = false
+          if (queue.buffered.length && !this.closing) this.track(this.runBatch(routeKey, queue))
+        }
+        return
+      }
+    }
+    const slackAt = conversation
+      ? 0
+      : queue.buffered.findIndex((event) => event.channel === 'slack' || this.hydrated.has(event))
     const events = queue.buffered.splice(0, slackAt === 0 ? 1 : slackAt < 0 ? queue.buffered.length : slackAt)
     const first = events[0]
     const author = first && slackAuthor(first)
@@ -1202,6 +1246,12 @@ export class Gateway {
       this.stopTypingForEvents(active.events)
       if (conversation) this.log.warn('[inkbox] conversation outcome unavailable')
       else this.log.error('[inkbox] inbound turn failed', error)
+      if (conversation && !conversation.dispatched() && !active.abort.signal.aborted && !this.closing)
+        error = new ModelTurnError(
+          'Conversation unavailable',
+          'model_unavailable',
+          'I could not process this message. Please try again with a shorter message.',
+        )
       if (error instanceof ModelTurnError) {
         const { code } = error
         // A reply sent before the refusal settles its event, and the events batched before it, as

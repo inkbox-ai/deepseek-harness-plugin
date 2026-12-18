@@ -115,8 +115,7 @@ that cannot keep this background out of its saved session must leave this
 feature disabled. Ordinary webhook delivery stays available.
 
 An isolated agent can read and reply to the incoming agent task. It cannot
-start a new task from that request. When scheduling is available on other
-turns, the host saves prompt schedules so they can run after the session ends.
+start a new task from that request.
 
 ## Remote tools
 

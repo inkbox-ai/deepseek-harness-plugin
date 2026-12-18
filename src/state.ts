@@ -38,6 +38,7 @@ export interface GatewayState {
   routingKey: string
   routes: Record<string, RouteRecord>
   conversationEvents: Record<string, string>
+  conversationSources: Record<string, string>
   seen: Record<string, number>
   replied: Record<string, number>
   failed: Record<string, FailedEvent>
@@ -53,6 +54,7 @@ function freshState(): GatewayState {
     routingKey: randomBytes(32).toString('base64url'),
     routes: {},
     conversationEvents: {},
+    conversationSources: {},
     seen: {},
     replied: {},
     failed: {},
@@ -72,6 +74,9 @@ function validate(value: unknown): GatewayState {
     routingKey: raw.routingKey,
     routes: raw.routes && typeof raw.routes === 'object' ? raw.routes : {},
     conversationEvents: raw.conversationEvents ?? {},
+    conversationSources:
+      raw.conversationSources ??
+      Object.fromEntries(Object.entries(raw.conversationEvents ?? {}).map(([id, source]) => [source, id])),
     seen: raw.seen && typeof raw.seen === 'object' ? raw.seen : {},
     replied: raw.replied && typeof raw.replied === 'object' ? raw.replied : {},
     failed: validateFailed(raw.failed),

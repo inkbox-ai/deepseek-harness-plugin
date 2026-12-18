@@ -220,9 +220,9 @@ export async function persistentTurn(
     key,
     liveIds: bundle.live_ids,
     channel: bundle.channel,
-    run: (runtime: ConversationRuntime) =>
+    run: (runtime: ConversationRuntime, route = key) =>
       runtime.withSession(
-        key,
+        route,
         async (session) => {
           await session.submit(live, background.render(session.known_ids, session.budget))
         },
@@ -256,26 +256,7 @@ const channels = new Map([
 
 function checkSource({ event_type: event, data }: Live, bundle: Bundle) {
   const { channel, conversation_id: conversation } = bundle
-  if (event === 'schedule.fired' || event === 'inbound.received')
-    check(bundle.live_ids.length === 1 && bundle.live_ids[0] === bundle.trigger_id)
-  if (event === 'schedule.fired') {
-    check(
-      channel === 'schedule' &&
-        data.schedule_id === conversation &&
-        data.occurrence_id === bundle.execution_id &&
-        ['name', 'prompt', 'intended_due_at'].every((key) => text(data[key])),
-    )
-  } else if (event === 'inbound.received') {
-    check(
-      channel === 'inbound' &&
-        row(data.source) &&
-        data.source.id === `inbsrc_${conversation}` &&
-        data.delivery_id === bundle.execution_id &&
-        row(data.handler) &&
-        data.handler.type === 'agent' &&
-        Object.keys(data.handler).length === 1,
-    )
-  } else if (event === 'a2a.task.created' || event === 'a2a.task.message') {
+  if (event === 'a2a.task.created' || event === 'a2a.task.message') {
     check(channel === 'a2a' && data.task_id === conversation)
   } else {
     check(channels.get(event) === channel)
@@ -294,7 +275,7 @@ function checkSource({ event_type: event, data }: Live, bundle: Bundle) {
   }
 }
 
-function toolsFor({ event_type: event, data }: Live, bundle: Bundle): string[] {
+function toolsFor({ event_type: event, data }: Live): string[] {
   if (event === 'a2a.task.created' || event === 'a2a.task.message') {
     const { caller, sender } = data
     check(
@@ -310,42 +291,7 @@ function toolsFor({ event_type: event, data }: Live, bundle: Bundle): string[] {
     )
     return ['task_read', 'task_reply']
   }
-  const tools = ['history', 'attachment', 'reply', 'schedule']
-  if (channels.has(event) && bundle.live_ids.length) tools.push('private_reply')
-  return tools
-}
-
-function checkSchedule(args: Row) {
-  const fields = args.fields === undefined ? {} : args.fields
-  check(
-    text(args.action) &&
-      ['create', 'update', 'delete'].includes(args.action) &&
-      Object.keys(args).every((key) =>
-        ['action', 'schedule_id', 'expected_revision', 'fields'].includes(key),
-      ) &&
-      typeof args.expected_revision === 'number' &&
-      Number.isSafeInteger(args.expected_revision) &&
-      args.expected_revision >= 0 &&
-      row(fields) &&
-      Object.keys(fields).every((key) => ['name', 'task', 'timing', 'enabled'].includes(key)),
-  )
-  if (args.action === 'create')
-    check(
-      args.expected_revision === 0 &&
-        !('schedule_id' in args) &&
-        'name' in fields &&
-        'task' in fields &&
-        'timing' in fields,
-    )
-  else check(args.expected_revision > 0 && text(args.schedule_id))
-  if (args.action === 'delete') check(Object.keys(fields).length === 0)
-  if ('task' in fields)
-    check(
-      row(fields.task) &&
-        Object.keys(fields.task).length === 2 &&
-        fields.task.kind === 'prompt' &&
-        text(fields.task.prompt),
-    )
+  return ['history', 'attachment', 'reply', 'private_reply']
 }
 
 // UUIDv5 with the execution as namespace. Retrying a call keeps its receipt identity.
@@ -377,7 +323,7 @@ export async function runIsolated(envelope: Row, options: IsolatedOptions): Prom
       bundle.scope_revision === options.scope_revision,
   )
   const catalogId = operation(bundle.execution_id, 'catalog')
-  const candidates = toolsFor(live, bundle)
+  const candidates = toolsFor(live)
   const prepared = prepareConversation(bundle, { budget: options.budget ?? 8000 })
   const catalog = await options.broker(catalogId, 'mcp', {})
   check(row(catalog) && Array.isArray(catalog.tools))
@@ -413,8 +359,7 @@ export async function runIsolated(envelope: Row, options: IsolatedOptions): Prom
           text(args.source_message_id) &&
           bundle.live_ids.includes(args.source_message_id),
       )
-    } else if (name === 'schedule') checkSchedule(args)
-    else if (name.startsWith('mcp_')) {
+    } else if (name.startsWith('mcp_')) {
       args = { name, arguments: args }
       name = 'mcp'
     }

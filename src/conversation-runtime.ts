@@ -20,10 +20,6 @@ import type { StateStore } from './state.js'
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 
-export function conversationRoute(key: string) {
-  return `conversation:${key}`
-}
-
 export function conversationEvent(live: Live, routingKey: string) {
   const event = routeWebhook(live, routingKey, false)
   if (!event || !['sms', 'imessage', 'whatsapp', 'email'].includes(event.channel)) return
@@ -92,6 +88,7 @@ interface ActiveTurn {
 
 export interface ConversationInput {
   message: UserMessage
+  dispatched(): boolean
   replyId(): string | undefined
 }
 
@@ -169,6 +166,7 @@ export class NativeConversationRuntime implements ConversationRuntime {
         if (!budget) throw new Error('Conversation exceeds the available model context')
         budget = Math.floor(Math.min(budget, remaining) / 2)
         background = active.resize(budget)
+        if (!background) break
       }
     }
     const projected = deepFreeze({ ...request, messages })
@@ -188,11 +186,10 @@ export class NativeConversationRuntime implements ConversationRuntime {
   }
 
   async withSession(
-    key: string,
+    route: string,
     turn: Parameters<ConversationRuntime['withSession']>[1],
     context: ConversationContext,
   ) {
-    const route = conversationRoute(key)
     const previous = this.lanes.get(route) ?? Promise.resolve()
     const work = previous.then(async () => {
       const agent = await this.agents.get(route)
@@ -259,6 +256,7 @@ export class NativeConversationRuntime implements ConversationRuntime {
           try {
             await this.run(event, {
               message: input,
+              dispatched: () => active.dispatched,
               replyId() {
                 if (!active.dispatched) throw new Error('Conversation request was not dispatched')
                 const reply = session.events

@@ -116,7 +116,7 @@ async function open(stateDir: string, adapter: LlmAdapter) {
   await ctx.plugin(AgentLoop)
   const sendIMessage = vi.fn(async () => ({ id: 'outbound' }))
   const runtime = {
-    getIdentity: async () => ({ id: 'agent', sendIMessage }),
+    getIdentity: async () => ({ id: 'agent', sendIMessage, sendIMessageTyping: async () => {} }),
     getClient: async () => ({}),
     resolveSigningKey: async () => 'example',
   }
@@ -393,6 +393,37 @@ it('sends separate background and live messages through the native chat adapter'
     const path = host.ctx.sessionPersistence.locate(session.header)?.path
     if (!path) throw new Error('Missing native path')
     expect(await readFile(path, 'utf8')).not.toContain('read-only background')
+  } finally {
+    await host.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.skipIf(!available)('keeps the ordinary session and visibly settles a rejected first request', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+  vi.stubEnv('HOME', root)
+  vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+  const adapter = new Capture()
+  const host = await open(root, adapter)
+  try {
+    const { hosted_delivery, ...ordinary } = delivery('a', 'one', 'ordinary')
+    await host.gateway.dispatchVerified(ordinary, 'inkbox')
+    await vi.waitFor(() => expect(host.gateway.eventState(ordinary.id)).toBe('completed'), { timeout: 5000 })
+    const next = delivery('b', 'two', 'hydrated')
+    await host.gateway.dispatchVerified(next, 'inkbox')
+    await vi.waitFor(() => expect(host.gateway.eventState(next.id)).toBe('completed'))
+    expect(adapter.requests[1]?.sessionId).toBe(adapter.requests[0]?.sessionId)
+    expect(host.ctx.sessions.list()).toHaveLength(1)
+    const last = delivery('c', 'three', 'oversize'.repeat(12000))
+    await host.gateway.dispatchVerified(last, 'inkbox')
+    await vi.waitFor(() =>
+      expect(host.gateway.eventState(last.id)).toEqual({ state: 'failed', code: 'model_unavailable' }),
+    )
+    expect(adapter.requests).toHaveLength(2)
+    expect(host.sendIMessage).toHaveBeenLastCalledWith({
+      conversationId: 'thread',
+      text: expect.stringContaining('try again'),
+    })
   } finally {
     await host.close()
     await rm(root, { recursive: true, force: true })

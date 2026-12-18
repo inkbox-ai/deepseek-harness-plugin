@@ -315,45 +315,28 @@ describe.skipIf(!available)('hosted conversation', () => {
     expect(run_turn).not.toHaveBeenCalled()
   })
 
-  it('uses only advertised operations and prompt schedules', async () => {
+  it('uses only advertised operations and selected tools', async () => {
     const { envelope, bundle } = sample()
     bundle.memories = ['temporary']
     const broker = catalog('private_reply', 'schedule', 'task_read', 'mcp_selected')
-    const fields = {
-      name: 'Daily',
-      timing: { kind: 'interval', seconds: 86400 },
-      task: { kind: 'prompt', prompt: 'Check progress' },
-    }
-    const job = { action: 'create', expected_revision: 0, fields }
     await runIsolated(envelope, {
       ...binding,
       broker,
       run_turn: async (request, invoke) => {
         expect(request.context).toContain('temporary')
         expect(JSON.stringify(request.live)).not.toContain('temporary')
-        expect(request.tools).toEqual(['schedule', 'private_reply', 'mcp_selected'])
+        expect(request.tools).toEqual(['private_reply', 'mcp_selected'])
         await expect(
           invoke('bad', 'private_reply', { source_message_id: 'm1', text: 'Hi', channel: 'email' }),
         ).rejects.toThrow()
-        await expect(
-          invoke('bad', 'schedule', { ...job, fields: { ...fields, execution_grant: {} } }),
-        ).rejects.toThrow()
-        await invoke('save', 'schedule', job)
-        await invoke('update', 'schedule', {
-          action: 'update',
-          schedule_id: 'daily',
-          expected_revision: 1,
-          fields: { enabled: false },
-        })
-        await invoke('remove', 'schedule', { action: 'delete', schedule_id: 'daily', expected_revision: 2 })
+        await expect(invoke('bad', 'schedule', {})).rejects.toThrow()
         await invoke('selected', 'mcp_selected', {})
       },
     })
-    expect(broker.mock.calls[1]?.slice(1)).toEqual(['schedule', job])
-    expect(broker.mock.calls[4]?.slice(1)).toEqual(['mcp', { name: 'mcp_selected', arguments: {} }])
+    expect(broker.mock.calls[1]?.slice(1)).toEqual(['mcp', { name: 'mcp_selected', arguments: {} }])
   })
 
-  it.each(['schedule', 'inbound'])('binds a %s job to one execution', async (channel) => {
+  it.each(['schedule', 'inbound'])('rejects %s deliveries before tool discovery', async (channel) => {
     const schedule = channel === 'schedule'
     const { bundle, envelope } = sample('ephemeral', schedule ? 'schedule.fired' : 'inbound.received')
     bundle.channel = channel
@@ -370,14 +353,9 @@ describe.skipIf(!available)('hosted conversation', () => {
       : { source: { id: 'inbsrc_room' }, delivery_id: binding.execution_id, handler: { type: 'agent' } }
     const broker = catalog('history', 'private_reply', 'task_reply')
     const run_turn = vi.fn(async () => {})
-    await runIsolated(envelope, { ...binding, broker, run_turn })
-    expect(run_turn).toHaveBeenCalledWith(
-      expect.objectContaining({ tools: ['history'] }),
-      expect.any(Function),
-    )
-    envelope.data[schedule ? 'occurrence_id' : 'delivery_id'] = randomUUID()
     await expect(runIsolated(envelope, { ...binding, broker, run_turn })).rejects.toThrow()
-    expect(broker).toHaveBeenCalledOnce()
+    expect(broker).not.toHaveBeenCalled()
+    expect(run_turn).not.toHaveBeenCalled()
   })
 
   it('checks the retained Slack message ID', async () => {
