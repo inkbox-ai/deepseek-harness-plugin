@@ -325,8 +325,7 @@ export class Gateway {
             this.identity?.id,
             process.env.INKBOX_HOSTED_ACTIVATION_ID,
           )
-          const event = conversationEvent(turn.live, this.state.snapshot().routingKey)
-          if (!event || turn.liveIds.length !== 1 || event.messageId !== turn.liveIds[0])
+          if (!this.nativeConversationEvent(turn))
             return new Response('Conversation channel unavailable', { status: 409 })
         } catch (error) {
           return new Response('Conversation unavailable', {
@@ -419,6 +418,11 @@ export class Gateway {
     return new Response('Accepted', { status: 202 })
   }
 
+  private nativeConversationEvent(turn: Awaited<ReturnType<typeof persistentTurn>>) {
+    const event = conversationEvent(turn.live, this.state.snapshot().routingKey)
+    return event && turn.liveIds.length === 1 && event.messageId === turn.liveIds[0] ? event : undefined
+  }
+
   private async dispatchConversation(payload: Record<string, unknown>, arrival: number): Promise<Response> {
     const runtime = this.conversationRuntime
     let turn: Awaited<ReturnType<typeof persistentTurn>>
@@ -432,8 +436,8 @@ export class Gateway {
     if (!runtime || this.closing) return new Response('Conversation unavailable', { status: 503 })
     const id = turn.id
     const native = runtime instanceof NativeConversationRuntime
-    const event = native ? conversationEvent(turn.live, this.state.snapshot().routingKey) : undefined
-    if (native && (!event || turn.liveIds.length !== 1 || event.messageId !== turn.liveIds[0]))
+    const event = native ? this.nativeConversationEvent(turn) : undefined
+    if (native && !event)
       return new Response('Conversation channel unavailable', { status: 503 })
     const source = createHash('sha256')
       .update(JSON.stringify([this.identity?.id, turn.channel, turn.liveIds]))
