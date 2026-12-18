@@ -55,6 +55,47 @@ function sample(mode = 'ephemeral', event = 'imessage.received') {
   return { bundle, envelope }
 }
 
+function companionDelivery(phase = 'live', channel = 'imessage') {
+  const event = channel === 'email' ? 'message' : channel === 'sms' ? 'text' : channel
+  const { envelope, bundle } = sample(
+    'ephemeral',
+    channel === 'slack' ? 'slack.thread_reply_received' : `${event}.received`,
+  )
+  const conversation = randomUUID()
+  bundle.channel = channel
+  bundle.conversation_id = conversation
+  const companion: Record<string, unknown> = {
+    channel: channel === 'email' ? 'mail' : channel === 'sms' ? 'phone' : channel,
+    conversation_id: conversation,
+    scope_id: randomUUID(),
+    phase,
+    sequence: 2,
+  }
+  if (phase !== 'ordinary') companion.activation_id = randomUUID()
+  if (channel === 'slack') {
+    bundle.conversation_id += ':123.456'
+    envelope.data = {
+      identity_id: binding.identity_id,
+      message_id: 'm3',
+      conversation_id: 'C123',
+      thread_ts: '123.456',
+      message_ts: '123.789',
+      event: { text: 'Question' },
+    }
+  } else {
+    envelope.data = {
+      [channel === 'sms' ? 'text_message' : 'message']: {
+        id: 'm3',
+        direction: 'inbound',
+        [channel === 'email' ? 'thread_id' : 'conversation_id']: conversation,
+        [channel === 'email' ? 'body' : channel === 'sms' ? 'text' : 'content']: 'Question',
+        ...(['imessage', 'whatsapp'].includes(channel) ? { is_group: true } : {}),
+      },
+    }
+  }
+  return { ...envelope, companion }
+}
+
 const catalog = (...names: string[]) =>
   vi.fn(async (_id: string, _name: string, _args: Record<string, unknown>) => ({
     tools: names.map((name) => ({ name })),
@@ -98,6 +139,98 @@ describe.skipIf(!available)('hosted conversation', () => {
     const context = String(submit.mock.calls[0]?.at(1))
     expect(context.match(/Same/g)?.length ?? 0).toBe(3 - count)
     expect(context).not.toContain('Question')
+  })
+
+  it.each(['ordinary', 'initialization', 'live'])(
+    'uses only scoped history for %s Companion turns',
+    async (phase) => {
+      for (const channel of ['email', 'sms', 'imessage', 'whatsapp', 'slack']) {
+        const envelope = companionDelivery(phase, channel)
+        const run_turn = vi.fn(async () => {})
+        await runIsolated(envelope, { ...binding, broker: catalog('reply'), run_turn })
+        expect(run_turn).toHaveBeenCalledOnce()
+        expect(run_turn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            live: { id: envelope.id, event_type: envelope.event_type, data: envelope.data },
+            context: expect.stringMatching(/Same.*Same.*Same/),
+          }),
+          expect.any(Function),
+        )
+        expect(JSON.stringify(run_turn.mock.calls).match(/Question/g)).toHaveLength(1)
+      }
+    },
+  )
+
+  it('rejects conflicting Companion metadata before discovery', async () => {
+    const envelope = companionDelivery('initialization')
+    const broker = catalog('reply')
+    const run_turn = vi.fn(async () => {})
+    for (const patch of [
+      { history: [] },
+      { history_complete: false },
+      { history_next_cursor: null },
+      { reply_context: {} },
+      { channel: 'phone' },
+      { phase: 'unknown' },
+      { phase: 'ordinary' },
+      { sequence: true },
+      { sequence: 0 },
+      { scope_id: '' },
+      { activation_id: null },
+      { conversation_id: randomUUID() },
+    ]) {
+      const companion = { ...envelope.companion, ...patch }
+      await expect(runIsolated({ ...envelope, companion }, { ...binding, broker, run_turn })).rejects.toThrow(
+        InvalidConversation,
+      )
+    }
+    expect(broker).not.toHaveBeenCalled()
+    expect(run_turn).not.toHaveBeenCalled()
+  })
+
+  it('rejects unscoped Companion inputs before discovery', async () => {
+    const broker = catalog('reply')
+    const run_turn = vi.fn(async () => {})
+    for (const [channel, section, patch] of [
+      ['imessage', 'data', { context: { history: [] } }],
+      ['imessage', 'message', { direction: 'outbound' }],
+      ['imessage', 'message', { is_group: false }],
+      ['imessage', 'bundle', { memories: ['private'] }],
+      ['imessage', 'bundle', { live_ids: ['m2', 'm3'] }],
+      ['whatsapp', 'message', { agent_identity_id: 'other' }],
+      ['email', 'message', { reply_to: 'other@example.com' }],
+      ['sms', 'data', { contacts: [{ name: 'private' }] }],
+      ['slack', 'data', { thread_ts: '123.999' }],
+      ['slack', 'event', { history: [] }],
+    ] as const) {
+      const envelope = companionDelivery('live', channel)
+      const {
+        data,
+        hosted_delivery: { conversation: bundle },
+      } = envelope
+      const sections: Record<string, unknown> = { data, bundle, ...data }
+      Object.assign(sections[section] as object, patch)
+      await expect(runIsolated(envelope, { ...binding, broker, run_turn })).rejects.toThrow(
+        InvalidConversation,
+      )
+    }
+    expect(broker).not.toHaveBeenCalled()
+    expect(run_turn).not.toHaveBeenCalled()
+  })
+
+  it('requires activation and isolated delivery for active Companion turns', async () => {
+    const envelope = companionDelivery()
+    envelope.hosted_delivery.conversation.mode = 'persistent'
+    await expect(persistentTurn(envelope, binding.identity_id, binding.activation_id)).rejects.toThrow(
+      InvalidConversation,
+    )
+    envelope.hosted_delivery.conversation.mode = 'ephemeral'
+    delete envelope.companion.activation_id
+    const broker = catalog()
+    await expect(runIsolated(envelope, { ...binding, broker, run_turn: vi.fn() })).rejects.toThrow(
+      InvalidConversation,
+    )
+    expect(broker).not.toHaveBeenCalled()
   })
 
   it('binds the execution and rejects caller events before discovery', async () => {

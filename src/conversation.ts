@@ -20,6 +20,9 @@ export type HistoryItem = {
 }
 type Bundle = Binding & {
   history: HistoryItem[]
+  facts: string[]
+  memories: string[]
+  recent: Row[]
   channel: string
   conversation_id: string
   live_ids: string[]
@@ -86,16 +89,88 @@ async function validate(
       bundle.live_ids.length > 0,
   )
   const live: Live = { id: bundle.trigger_id, event_type: envelope.event_type, data: envelope.data }
-  const companion = envelope.companion
-  if (companion != null)
-    check(
-      row(companion) &&
-        companion.phase === 'ordinary' &&
-        companion.conversation_id === bundle.conversation_id &&
-        !('history' in companion),
-    )
   checkSource(live, bundle)
+  if (envelope.companion != null) checkCompanion(envelope, live, bundle)
   return { bundle, live, prepareConversation }
+}
+
+const companionChannels = new Map([
+  ['email', 'mail'],
+  ['sms', 'phone'],
+  ['imessage', 'imessage'],
+  ['whatsapp', 'whatsapp'],
+  ['slack', 'slack'],
+])
+
+const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+
+function checkCompanion(envelope: Row, { event_type, data }: Live, bundle: Bundle) {
+  const meta = envelope.companion
+  const family = companionChannels.get(bundle.channel)
+  check(
+    row(meta) &&
+      family &&
+      meta.channel === family &&
+      text(meta.scope_id) &&
+      uuid.test(meta.scope_id) &&
+      text(meta.conversation_id) &&
+      uuid.test(meta.conversation_id) &&
+      typeof meta.sequence === 'number' &&
+      Number.isSafeInteger(meta.sequence) &&
+      meta.sequence > 0 &&
+      bundle.live_ids.length === 1 &&
+      !bundle.facts.length &&
+      !bundle.memories.length &&
+      !bundle.recent.length,
+  )
+  // Only isolated turns route activated group actions through the broker.
+  if (meta.phase === 'ordinary') check(Object.keys(meta).length === 5)
+  else
+    check(
+      bundle.mode === 'ephemeral' &&
+        (meta.phase === 'initialization' || meta.phase === 'live') &&
+        Object.keys(meta).length === 6 &&
+        text(meta.activation_id) &&
+        uuid.test(meta.activation_id),
+    )
+
+  let conversation = meta.conversation_id
+  let message: Row
+  if (bundle.channel === 'slack') {
+    const thread = data.thread_ts || data.message_ts
+    check(event_type !== 'slack.dm_received' && text(thread))
+    conversation += `:${thread}`
+    check(row(data.event))
+    message = data.event
+  } else {
+    const record = bundle.channel === 'sms' ? data.text_message : data.message
+    check(
+      row(record) &&
+        record.direction === 'inbound' &&
+        (!('is_group' in record) || record.is_group === true) &&
+        (!('agent_identity_id' in record) || record.agent_identity_id === bundle.identity_id),
+    )
+    message = record
+  }
+  check(conversation === bundle.conversation_id)
+  // Only the scoped bundle may carry history.
+  const extra = [
+    'history',
+    'history_complete',
+    'history_next_cursor',
+    'reply_context',
+    'context',
+    'conversation',
+  ]
+  check(extra.every((field) => !(field in envelope)))
+  extra.push('companion', 'reply_to', 'bcc_addresses', 'contact_id', 'actor_profile')
+  for (const item of [data, message]) {
+    check(extra.every((field) => !(field in item)))
+    for (const key of ['contacts', 'agent_identities']) {
+      const values = item[key]
+      check(values === undefined || (Array.isArray(values) && !values.length))
+    }
+  }
 }
 
 function context(prepared: Prepared): string {
@@ -275,7 +350,7 @@ function checkSchedule(args: Row) {
 
 // UUIDv5 with the execution as namespace. Retrying a call keeps its receipt identity.
 function operation(execution: string, action: string) {
-  check(/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(execution))
+  check(uuid.test(execution.toLowerCase()))
   const hash = createHash('sha1')
     .update(Buffer.from(execution.replaceAll('-', ''), 'hex'))
     .update(action)
