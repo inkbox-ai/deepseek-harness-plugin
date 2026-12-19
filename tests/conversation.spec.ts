@@ -107,6 +107,7 @@ const sdkModule = '@inkbox/sdk/conversation'
 const available = await import(sdkModule).then(
   () => true,
   (error) => {
+    if (process.env.INKBOX_REQUIRE_CONVERSATION) throw error
     if (
       error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED' ||
       error.message.includes('Missing "./conversation" specifier')

@@ -1207,11 +1207,19 @@ export class Gateway {
       const event = this.nativeConversationEvent(turn)
       if (
         !event ||
-        event.routeKey !== routeKey ||
         event.eventId !== eventId ||
         !(this.conversationRuntime instanceof NativeConversationRuntime)
       )
         throw new InvalidConversation()
+      if (event.routeKey !== routeKey) {
+        // The SDK verified the same source. Persist only its new lane, then
+        // refresh again at the head of that queue before opening a session.
+        await this.state.mutate((state) => {
+          const saved = state.preparations[eventId]
+          if (saved?.reference === reference && saved.routeKey === routeKey) saved.routeKey = event.routeKey
+        })
+        return
+      }
       if (event.typingConversationId) this.startTyping(event.typingConversationId)
       try {
         await turn.run(this.conversationRuntime, routeKey)
@@ -1219,7 +1227,7 @@ export class Gateway {
         this.stopTypingForEvents([event])
       }
     } catch (error) {
-      if (this.closing || !this.state.snapshot().preparations[eventId]) return
+      if (this.closing || this.state.snapshot().preparations[eventId]?.routeKey !== routeKey) return
       if (error instanceof AlreadySubmitted) {
         // A native receipt proves the input crossed the fence. Its outcome is unknown.
         await this.state.mutate((state) => {
@@ -1256,7 +1264,10 @@ export class Gateway {
     } finally {
       queue.preparing = undefined
       if (queue.buffered[0] === pending) queue.buffered.shift()
-      if (!this.closing && this.state.snapshot().preparations[eventId]) {
+      const saved = this.state.snapshot().preparations[eventId]
+      if (!this.closing && saved && saved.routeKey !== routeKey) {
+        this.enqueueConversation(saved)
+      } else if (!this.closing && saved) {
         // A failed state write must not cause a tight retry loop.
         if (pending.dueAt <= Date.now()) pending.dueAt = Date.now() + 60_000
         queue.buffered.unshift(pending)
@@ -1320,7 +1331,8 @@ export class Gateway {
                 if (!pending) return
                 // Remove retry eligibility durably before native followup can take effect.
                 await this.state.mutate((state) => {
-                  if (this.closing || state.preparations[pending.eventId]?.reference !== pending.reference)
+                  const saved = state.preparations[pending.eventId]
+                  if (this.closing || saved?.reference !== pending.reference || saved.routeKey !== routeKey)
                     throw new Error('Conversation no longer queued')
                   delete state.preparations[pending.eventId]
                 })

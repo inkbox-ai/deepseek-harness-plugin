@@ -30,6 +30,7 @@ const sdk = '@inkbox/sdk/conversation'
 const available = await import(sdk).then(
   () => true,
   (error) => {
+    if (process.env.INKBOX_REQUIRE_CONVERSATION) throw error
     if (
       error.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED' ||
       error.message.includes('Missing "./conversation" specifier')
@@ -588,6 +589,49 @@ it.skipIf(!available)('refreshes the first delivery and isolates changes of thre
     expect(JSON.stringify(adapter.requests)).not.toContain('expired fact')
     expect(JSON.stringify(adapter.requests.slice(1))).not.toContain('initial request')
     expect(new Set(adapter.requests.map((request) => request.sessionId)).size).toBe(3)
+  } finally {
+    await host.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.skipIf(!available)('moves pending work to the refreshed lane and rechecks it after restart', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+  vi.stubEnv('HOME', root)
+  vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+  const adapter = new Capture()
+  let host = await open(root, adapter)
+  try {
+    const first = delivery('a', 'one', 'removed message')
+    await host.gateway.dispatchVerified(first, 'inkbox')
+    await vi.waitFor(() => expect(host.gateway.eventState(first.id)).toBe('completed'))
+    const event = delivery('b', 'two', 'new question', [item('one', 'removed message')])
+    const fresh = structuredClone(event)
+    fresh.hosted_delivery.conversation.scope_revision = 'history-changed'
+    fresh.hosted_delivery.conversation.history = []
+    Object.assign(fresh.data, { contacts: [{ id: 'linked', address: sender }] })
+    host.refreshHostedConversation.mockResolvedValueOnce(fresh).mockRejectedValueOnce({ statusCode: 503 })
+    await host.gateway.dispatchVerified(event, 'inkbox')
+    await vi.waitFor(() => expect(host.gateway.state.snapshot().preparations[event.id]?.attempts).toBe(1))
+    const pending = host.gateway.state.snapshot().preparations[event.id]
+    expect(pending).toBeDefined()
+    expect(host.gateway.state.snapshot().routes).not.toHaveProperty(pending?.routeKey ?? '')
+    expect(adapter.requests).toHaveLength(1)
+    expect(await readFile(join(root, 'gateway-state.json'), 'utf8')).not.toMatch(
+      /removed message|new question/,
+    )
+    await host.close()
+    host = await open(root, adapter)
+    host.refreshHostedConversation.mockResolvedValue(fresh)
+    host.gateway.resumeDeliveries()
+    await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'), { timeout: 4000 })
+    expect(host.refreshHostedConversation).toHaveBeenCalledOnce()
+    expect(host.sendIMessage).toHaveBeenCalledOnce()
+    expect(adapter.requests).toHaveLength(2)
+    expect(adapter.requests[1]?.sessionId).not.toBe(adapter.requests[0]?.sessionId)
+    expect(JSON.stringify(adapter.requests[1]?.messages)).not.toContain('removed message')
+    expect(JSON.stringify(adapter.requests[1]?.messages)).toContain('new question')
+    expect(host.gateway.state.snapshot().preparations).toEqual({})
   } finally {
     await host.close()
     await rm(root, { recursive: true, force: true })
