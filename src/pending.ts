@@ -61,6 +61,10 @@ export class PendingPrompts {
     return this.clock
   }
 
+  active(routeKey: string): boolean {
+    return this.waiters.get(routeKey)?.activatedAt !== undefined
+  }
+
   get size(): number {
     return this.waiters.size
   }

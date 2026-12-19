@@ -115,8 +115,14 @@ async function open(stateDir: string, adapter: LlmAdapter) {
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(AgentLoop)
   const sendIMessage = vi.fn(async () => ({ id: 'outbound' }))
+  const refreshHostedConversation = vi.fn<() => Promise<unknown>>()
   const runtime = {
-    getIdentity: async () => ({ id: 'agent', sendIMessage, sendIMessageTyping: async () => {} }),
+    getIdentity: async () => ({
+      refreshHostedConversation,
+      id: 'agent',
+      sendIMessage,
+      sendIMessageTyping: async () => {},
+    }),
     getClient: async () => ({}),
     resolveSigningKey: async () => 'example',
   }
@@ -131,6 +137,7 @@ async function open(stateDir: string, adapter: LlmAdapter) {
     ctx,
     gateway,
     sendIMessage,
+    refreshHostedConversation,
     close: async () => {
       await gateway.close()
       unregister()
@@ -439,3 +446,114 @@ it.skipIf(!available)('keeps the ordinary session and visibly settles a rejected
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it.skipIf(!available)(
+  'recovers an accepted message after resume fails, without replaying the old context',
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+    vi.stubEnv('HOME', root)
+    vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+    const adapter = new Capture()
+    let host = await open(root, adapter)
+    try {
+      const first = delivery('a', 'one', 'hello')
+      await host.gateway.dispatchVerified(first, 'inkbox')
+      await vi.waitFor(() => expect(host.gateway.eventState(first.id)).toBe('completed'))
+      await host.close()
+      host = await open(root, adapter)
+      const resume = vi.spyOn(host.ctx.agents, 'resume').mockRejectedValueOnce(new Error('private error'))
+      const event = delivery('b', 'two', 'live question', [item('prior', 'old context')])
+      expect((await host.gateway.dispatchVerified(event, 'inkbox')).status).toBe(202)
+      await vi.waitFor(() => expect(host.gateway.state.snapshot().preparations[event.id]?.attempts).toBe(1))
+      expect(resume).toHaveBeenCalledOnce()
+      expect(host.gateway.eventState(event.id)).toBe('pending')
+      expect(await readFile(join(root, 'gateway-state.json'), 'utf8')).not.toMatch(
+        /old context|live question|private error/,
+      )
+      await host.close()
+      host = await open(root, adapter)
+      host.refreshHostedConversation.mockResolvedValue(
+        delivery('b', 'two', 'live question', [item('prior', 'fresh history')]),
+      )
+      host.gateway.resumeDeliveries()
+      expect((await host.gateway.dispatchVerified(event, 'inkbox')).status).toBe(200)
+      await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'), { timeout: 4000 })
+      expect(host.sendIMessage).toHaveBeenCalledOnce()
+      expect(adapter.requests).toHaveLength(2)
+      expect(JSON.stringify(adapter.requests[1])).toContain('fresh history')
+      expect(JSON.stringify(adapter.requests[1])).not.toContain('old context')
+      expect(host.gateway.state.snapshot().preparations).toEqual({})
+    } finally {
+      await host.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+it.skipIf(!available).each([true, false])(
+  'settles exhausted preparation and rechecks notice authority (allowed=%s)',
+  async (allowed) => {
+    const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+    vi.stubEnv('HOME', root)
+    vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+    const adapter = new Capture()
+    const host = await open(root, adapter)
+    try {
+      const get = vi.spyOn(host.gateway.agents, 'get').mockRejectedValue(new Error('session unavailable'))
+      const event = delivery('c', 'three', 'hello')
+      for (let i = 0; i < 4; i++) host.refreshHostedConversation.mockResolvedValueOnce(event)
+      if (allowed) host.refreshHostedConversation.mockResolvedValueOnce(event)
+      else host.refreshHostedConversation.mockRejectedValueOnce({ statusCode: 410 })
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+      expect((await host.gateway.dispatchVerified(event, 'inkbox')).status).toBe(202)
+      for (const [index, delay] of [1000, 5000, 30_000, 60_000].entries()) {
+        await vi.waitFor(() =>
+          expect(host.gateway.state.snapshot().preparations[event.id]?.attempts).toBe(index + 1),
+        )
+        expect(host.gateway.eventState(event.id)).toBe('pending')
+        await vi.advanceTimersByTimeAsync(delay)
+      }
+      await vi.waitFor(() => expect(host.gateway.activity().active).toBe(0))
+      expect(host.gateway.eventState(event.id)).toEqual({ state: 'failed', code: 'native_dispatch_failed' })
+      expect(get).toHaveBeenCalledTimes(5)
+      expect(adapter.requests).toHaveLength(0)
+      expect(host.sendIMessage).toHaveBeenCalledTimes(allowed ? 1 : 0)
+      expect((await host.gateway.dispatchVerified(event, 'inkbox')).status).toBe(200)
+      expect(host.gateway.eventState(event.id)).toEqual({ state: 'failed', code: 'native_dispatch_failed' })
+    } finally {
+      vi.useRealTimers()
+      await host.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)
+
+it.skipIf(!available)(
+  'never retries or sends a preparation refusal after ambiguous native submission',
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+    vi.stubEnv('HOME', root)
+    vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+    const adapter = new Capture()
+    const host = await open(root, adapter)
+    try {
+      const run = vi
+        .spyOn(host.gateway.agents, 'runMessage')
+        .mockImplementation(async (_route, _input, options) => {
+          await options.beforeSubmit?.()
+          throw new Error('native acceptance unknown')
+        })
+      const event = delivery('d', 'four', 'question')
+      await host.gateway.dispatchVerified(event, 'inkbox')
+      await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('uncertain'))
+      host.gateway.resumeDeliveries()
+      expect((await host.gateway.dispatchVerified(event, 'inkbox')).status).toBe(200)
+      expect(host.sendIMessage).not.toHaveBeenCalled()
+      expect(host.gateway.state.snapshot().preparations).toEqual({})
+      expect(run).toHaveBeenCalledOnce()
+    } finally {
+      await host.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  },
+)

@@ -33,6 +33,12 @@ type Bundle = Binding & {
 // Load only for hosted conversations. Earlier SDKs still handle ordinary events.
 async function sdk(): Promise<{
   validateConversation(raw: unknown): Bundle
+  conversationReference(event: Row): string
+  refreshConversation(
+    identity: { id: string },
+    activation: string,
+    source: { reference: string },
+  ): Promise<Row | undefined>
   prepareConversation(
     bundle: Bundle,
     options: { knownIds?: readonly (readonly string[])[]; budget: number },
@@ -210,12 +216,14 @@ export async function persistentTurn(
 ) {
   const { bundle, live, prepareConversation } = await validate(envelope, 'persistent', activation, identity)
   const key = prepareConversation(bundle, { budget: 0 }).session_key
+  const { conversationReference } = await sdk()
   const background: ConversationContext = {
     history: bundle.history,
     render: (knownIds, budget) => context(prepareConversation(bundle, { knownIds, budget })),
   }
   return {
     id: live.id,
+    reference: conversationReference(envelope),
     live,
     key,
     liveIds: bundle.live_ids,
@@ -229,6 +237,15 @@ export async function persistentTurn(
         background,
       ),
   }
+}
+
+export async function refreshTurn(reference: string, identity: { id: string } | undefined) {
+  const activation = process.env.INKBOX_HOSTED_ACTIVATION_ID
+  check(activation && identity)
+  const { refreshConversation } = await sdk()
+  const current = await refreshConversation(identity, activation, { reference })
+  check(current)
+  return persistentTurn(current, identity.id, activation)
 }
 
 type Invoke = (callId: string, name: string, args: Row) => Promise<unknown>

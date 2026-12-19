@@ -27,6 +27,8 @@ export function conversationEvent(live: Live, routingKey: string) {
   return event
 }
 
+export class AlreadySubmitted extends Error {}
+
 interface Receipt {
   id: string
   eventId: string
@@ -83,12 +85,14 @@ interface ActiveTurn {
   resize: (budget: number) => string
   generation: number
   signal?: AbortSignal
+  projecting: boolean
   dispatched: boolean
 }
 
 export interface ConversationInput {
   message: UserMessage
-  dispatched(): boolean
+  current(): boolean
+  rejected(): boolean
   replyId(): string | undefined
 }
 
@@ -137,6 +141,7 @@ export class NativeConversationRuntime implements ConversationRuntime {
     window: number | undefined,
     send: (options: GenerateOptions) => AsyncIterable<StreamChunk>,
   ): AsyncIterable<StreamChunk> {
+    active.projecting = true
     const index = request.messages.findIndex((message) => message.id === active.input.id)
     if (
       !isAgentLoopRequest(request) ||
@@ -215,7 +220,7 @@ export class NativeConversationRuntime implements ConversationRuntime {
             if (entry.type !== 'user/message') continue
             const receipt = receiptOf(entry.data)
             if (receipt && (receipt.id === event.messageId || receipt.eventId === live.id))
-              throw new Error('Conversation input already submitted')
+              throw new AlreadySubmitted('Conversation input already submitted')
           }
           const revision = context.history.find((item) => item.id === event.messageId)?.revision
           const input = createUserMessage({
@@ -238,6 +243,7 @@ export class NativeConversationRuntime implements ConversationRuntime {
             background,
             resize: (budget) => context.render(known, budget),
             generation,
+            projecting: false,
             dispatched: false,
           }
           let owner: number | undefined
@@ -256,7 +262,12 @@ export class NativeConversationRuntime implements ConversationRuntime {
           try {
             await this.run(event, {
               message: input,
-              dispatched: () => active.dispatched,
+              current: () =>
+                agent.session === session &&
+                this.ctx.sessions.get(session.id) === session &&
+                agent.options.provider === this.provider &&
+                session.surface.replaceGeneration === generation,
+              rejected: () => active.projecting && !active.dispatched,
               replyId() {
                 if (!active.dispatched) throw new Error('Conversation request was not dispatched')
                 const reply = session.events

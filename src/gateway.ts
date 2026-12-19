@@ -15,11 +15,12 @@ import {
   type InkboxWebSocket,
   type TunnelListener,
 } from '@inkbox/sdk/tunnels/connect'
-import { AgentManager, TurnCancelledError } from './agent-manager.js'
+import { AgentManager, SubmissionDeferred, TurnCancelledError } from './agent-manager.js'
 import { renderChannelEvent, resolveChannelInstruction } from './channel-instructions.js'
 import type { ResolvedConfig } from './config.js'
-import { type ConversationRuntime, InvalidConversation, persistentTurn } from './conversation.js'
+import { type ConversationRuntime, InvalidConversation, persistentTurn, refreshTurn } from './conversation.js'
 import {
+  AlreadySubmitted,
   type ConversationInput,
   conversationEvent,
   NativeConversationRuntime,
@@ -69,7 +70,7 @@ import {
   sendSlackReply,
   slackControlText,
 } from './slack.js'
-import { StateStore } from './state.js'
+import { type PendingConversation, StateStore } from './state.js'
 import { replyState } from './terminal-reply.js'
 import {
   pollVoiceNote,
@@ -81,8 +82,8 @@ import {
 import { authenticateWebhook } from './webhook-providers.js'
 
 interface Queue {
-  preparing?: boolean
-  buffered: RoutedEvent[]
+  preparing?: PendingConversation | undefined
+  buffered: (RoutedEvent | PendingConversation)[]
   timer: ReturnType<typeof setTimeout> | undefined
   active:
     | {
@@ -147,7 +148,10 @@ export class Gateway {
   private closing = false
   private voiceNotes: VoiceNoteInbox | undefined
   private slackConnection: Exclude<SlackStatus, 'disabled'> = 'unverified'
-  private readonly hydrated = new WeakMap<RoutedEvent, () => Promise<void>>()
+  private readonly initialTurns = new WeakMap<
+    PendingConversation,
+    Awaited<ReturnType<typeof persistentTurn>>
+  >()
   private readonly queues = new Map<string, Queue>()
   private readonly latestTargets = new Map<string, ReplyTarget>()
   private readonly prompts = new PendingPrompts()
@@ -197,7 +201,11 @@ export class Gateway {
       provider,
       async (event, input) => {
         const queue = this.queues.get(event.routeKey) ?? { buffered: [], timer: undefined, active: undefined }
-        if (!queue.preparing) {
+        if (queue.preparing) {
+          if (event.eventId !== queue.preparing.eventId || queue.buffered[0] !== queue.preparing)
+            throw new Error('Conversation route changed')
+          queue.buffered[0] = event
+        } else {
           if (queue.active || queue.buffered.length) throw new Error('Conversation route busy')
           this.queues.set(event.routeKey, queue)
           queue.buffered.push(event)
@@ -437,23 +445,41 @@ export class Gateway {
     const id = turn.id
     const native = runtime instanceof NativeConversationRuntime
     const event = native ? this.nativeConversationEvent(turn) : undefined
-    if (native && !event)
-      return new Response('Conversation channel unavailable', { status: 503 })
+    if (native && !event) return new Response('Conversation channel unavailable', { status: 503 })
     const source = createHash('sha256')
       .update(JSON.stringify([this.identity?.id, turn.channel, turn.liveIds]))
       .digest('hex')
-    const accepted = await this.state.mutate((state) => {
-      if (state.seen[id] !== undefined || Object.hasOwn(state.conversationEvents, id)) return false
-      if (Object.hasOwn(state.conversationSources, source)) return false
+    const pending = event && {
+      eventId: id,
+      routeKey: event.routeKey,
+      reference: turn.reference,
+      attempts: 0,
+      dueAt: 0,
+    }
+    const admission = await this.state.mutate((state) => {
+      if (state.seen[id] !== undefined || Object.hasOwn(state.conversationEvents, id)) return 'duplicate'
+      if (Object.hasOwn(state.conversationSources, source)) return 'duplicate'
       state.conversationSources[source] = id
       state.conversationEvents[id] = source
       state.seen[id] = Date.now()
-      return true
+      // An approval answer must never be replayed as a new user turn.
+      if (pending && this.prompts.active(pending.routeKey)) return 'answer'
+      if (pending) state.preparations[id] = pending
+      return 'accepted'
     })
-    if (!accepted) return new Response('Duplicate', { status: 200 })
-    if (event) {
-      this.hydrated.set(event, () => turn.run(runtime, event.routeKey))
-      await this.accept(event, arrival)
+    if (admission === 'duplicate') return new Response('Duplicate', { status: 200 })
+    if (event && pending) {
+      this.latestTargets.set(event.routeKey, event.target)
+      if (admission === 'answer') {
+        const consumed = this.prompts.tryConsume(event.routeKey, event, event.replyText.trim(), arrival)
+        await this.state.mutate((state) => {
+          if (consumed) state.replied[id] = Date.now()
+          else state.preparations[id] = pending
+        })
+        if (consumed) return new Response('Accepted', { status: 202 })
+      }
+      this.initialTurns.set(pending, turn)
+      this.enqueueConversation(pending)
       return new Response('Accepted', { status: 202 })
     }
     this.conversationTurns.add(id)
@@ -531,8 +557,8 @@ export class Gateway {
       await this.state.mutate((state) => {
         const existing = state.slackStops[receipt]
         if (existing) return existing.targets
-        const owned = (event: RoutedEvent | undefined) =>
-          event?.channel === 'slack' && event.sender === author
+        const owned = (event: RoutedEvent | PendingConversation | undefined) =>
+          event && 'channel' in event && event.channel === 'slack' && event.sender === author
         const active = queue?.active
         const targets = [
           ...(active?.phase === 'generating' && owned(active.events[0])
@@ -991,7 +1017,7 @@ export class Gateway {
     }
   }
 
-  /** A classified model failure carries its code; every other outcome stays a plain state. */
+  /** A classified failure carries its code. Other outcomes use a plain state. */
   eventState(
     eventId: string,
   ):
@@ -1000,10 +1026,10 @@ export class Gateway {
     | 'completed'
     | 'failed'
     | 'uncertain'
-    | { state: 'failed'; code: ModelFailureCode } {
+    | { state: 'failed'; code: ModelFailureCode | 'native_dispatch_failed' } {
     const state = this.state.snapshot()
     if (state.replied[eventId] !== undefined) return 'completed'
-    if (this.conversationTurns.has(eventId)) return 'pending'
+    if (this.conversationTurns.has(eventId) || state.preparations[eventId]) return 'pending'
     const failure = state.failed[eventId]
     if (failure !== undefined) return { state: 'failed', code: failure.code }
     for (const [id, delivery] of Object.entries(state.deliveries)) {
@@ -1022,7 +1048,8 @@ export class Gateway {
   }
 
   async quarantineDelivery(eventId: string): Promise<void> {
-    if (this.conversationTurns.has(eventId)) throw new Error('Delivery still has active work')
+    if (this.conversationTurns.has(eventId) || this.state.snapshot().preparations[eventId])
+      throw new Error('Delivery still has active work')
     if (
       [...this.queues.values()].some(
         (queue) =>
@@ -1108,7 +1135,6 @@ export class Gateway {
     if (event.typingConversationId) this.startTyping(event.typingConversationId)
     // A Slack message is its own turn, and nothing is steered into a Slack-owned turn.
     if (
-      !this.hydrated.has(event) &&
       !queue.preparing &&
       queue.active?.phase === 'generating' &&
       event.channel !== 'slack' &&
@@ -1124,16 +1150,105 @@ export class Gateway {
     }
     queue.buffered.push(event)
     if (queue.timer !== undefined) clearTimeout(queue.timer)
-    if (this.hydrated.has(event)) {
-      queue.timer = undefined
-      this.track(this.runBatch(event.routeKey, queue))
-      return
-    }
     queue.timer = setTimeout(() => {
       queue.timer = undefined
       const task = this.runBatch(event.routeKey, queue)
       this.track(task)
     }, this.config.batchWindowMs)
+  }
+
+  private enqueueConversation(pending: PendingConversation) {
+    const { routeKey, eventId } = pending
+    const queue = this.queues.get(routeKey) ?? { buffered: [], timer: undefined, active: undefined }
+    if (
+      queue.preparing?.eventId === eventId ||
+      queue.active?.events.some((event) => event.eventId === eventId) ||
+      queue.buffered.some((event) => event.eventId === eventId)
+    )
+      return
+    this.queues.set(routeKey, queue)
+    queue.buffered.push(pending)
+    this.track(this.runBatch(routeKey, queue))
+  }
+
+  private async failureNoticeTarget(pending: PendingConversation): Promise<ReplyTarget | undefined> {
+    try {
+      const current = await refreshTurn(pending.reference, this.identity)
+      const event = this.nativeConversationEvent(current)
+      if (!event || event.group || event.routeKey !== pending.routeKey || event.eventId !== pending.eventId)
+        return
+      if (this.runtime.remoteTools && (await replyState(this.runtime, event)) !== 'none') return
+      return event.target
+    } catch {
+      return
+    }
+  }
+
+  private async prepareConversation(pending: PendingConversation, queue: Queue) {
+    const { eventId, routeKey, reference } = pending
+    const initial = this.initialTurns.get(pending)
+    this.initialTurns.delete(pending)
+    try {
+      const turn = initial ?? (await refreshTurn(reference, this.identity))
+      const event = this.nativeConversationEvent(turn)
+      if (
+        !event ||
+        event.routeKey !== routeKey ||
+        event.eventId !== eventId ||
+        !(this.conversationRuntime instanceof NativeConversationRuntime)
+      )
+        throw new InvalidConversation()
+      if (event.typingConversationId) this.startTyping(event.typingConversationId)
+      try {
+        await turn.run(this.conversationRuntime, routeKey)
+      } finally {
+        this.stopTypingForEvents([event])
+      }
+    } catch (error) {
+      if (this.closing || !this.state.snapshot().preparations[eventId]) return
+      if (error instanceof AlreadySubmitted) {
+        // A native receipt proves the input crossed the fence. Its outcome is unknown.
+        await this.state.mutate((state) => {
+          delete state.preparations[eventId]
+        })
+        return
+      }
+      const delay = [1000, 5000, 30_000, 60_000][pending.attempts]
+      const revoked = (error as { kind?: unknown } | null)?.kind === 'revoked'
+      if (!revoked && !(error instanceof InvalidConversation) && delay !== undefined) {
+        pending.attempts++
+        pending.dueAt = Date.now() + delay
+        await this.state.mutate((state) => {
+          if (state.preparations[eventId]) state.preparations[eventId] = pending
+        })
+        this.log.warn('[inkbox] conversation preparation deferred')
+        return
+      }
+      // Check while the delivery is still pending. The owner can retire the
+      // source as soon as it observes a terminal receipt.
+      const target = revoked ? undefined : await this.failureNoticeTarget(pending)
+      const failed = await this.state.mutate((state) => {
+        if (!state.preparations[eventId]) return false
+        delete state.preparations[eventId]
+        state.failed[eventId] = { at: Date.now(), code: 'native_dispatch_failed' }
+        return true
+      })
+      if (!failed || !target || this.closing) return
+      try {
+        await this.deliver(target, 'I could not process your message. Please try again.')
+      } catch {
+        this.log.warn('[inkbox] conversation failure notice unavailable')
+      }
+    } finally {
+      queue.preparing = undefined
+      if (queue.buffered[0] === pending) queue.buffered.shift()
+      if (!this.closing && this.state.snapshot().preparations[eventId]) {
+        // A failed state write must not cause a tight retry loop.
+        if (pending.dueAt <= Date.now()) pending.dueAt = Date.now() + 60_000
+        queue.buffered.unshift(pending)
+      }
+      if (queue.buffered.length && !this.closing) this.track(this.runBatch(routeKey, queue))
+    }
   }
 
   private async runBatch(routeKey: string, queue: Queue, conversation?: ConversationInput): Promise<void> {
@@ -1142,25 +1257,27 @@ export class Gateway {
     if (!conversation) {
       if (queue.preparing) return
       const first = queue.buffered[0]
-      const prepare = first && this.hydrated.get(first)
-      if (first && prepare) {
-        queue.preparing = true
-        try {
-          await prepare()
-        } catch {
-          this.log.warn('[inkbox] conversation outcome unavailable')
-        } finally {
-          if (queue.buffered[0] === first) queue.buffered.shift()
-          queue.preparing = false
-          if (queue.buffered.length && !this.closing) this.track(this.runBatch(routeKey, queue))
+      if (first && 'reference' in first) {
+        if (queue.timer !== undefined) clearTimeout(queue.timer)
+        if (first.dueAt > Date.now()) {
+          queue.timer = setTimeout(() => this.track(this.runBatch(routeKey, queue)), first.dueAt - Date.now())
+          return
         }
-        return
+        queue.preparing = first
+        return this.prepareConversation(first, queue).catch(() => {
+          this.log.warn('[inkbox] conversation preparation state unavailable')
+        })
       }
     }
     const slackAt = conversation
       ? 0
-      : queue.buffered.findIndex((event) => event.channel === 'slack' || this.hydrated.has(event))
-    const events = queue.buffered.splice(0, slackAt === 0 ? 1 : slackAt < 0 ? queue.buffered.length : slackAt)
+      : queue.buffered.findIndex((event) => 'reference' in event || event.channel === 'slack')
+    const events = queue.buffered
+      .splice(0, slackAt === 0 ? 1 : slackAt < 0 ? queue.buffered.length : slackAt)
+      .map((event) => {
+        if ('reference' in event) throw new Error('Conversation was not prepared')
+        return event
+      })
     const first = events[0]
     const author = first && slackAuthor(first)
     const active: NonNullable<Queue['active']> = {
@@ -1183,6 +1300,17 @@ export class Gateway {
               signal,
               failOnError: true,
               requireEmptyInbox: true,
+              current: conversation.current,
+              beforeSubmit: async () => {
+                const pending = queue.preparing
+                if (!pending) return
+                // Remove retry eligibility durably before native followup can take effect.
+                await this.state.mutate((state) => {
+                  if (this.closing || state.preparations[pending.eventId]?.reference !== pending.reference)
+                    throw new Error('Conversation no longer queued')
+                  delete state.preparations[pending.eventId]
+                })
+              },
             })
           : await this.agents.run(
               routeKey,
@@ -1248,9 +1376,16 @@ export class Gateway {
       }
     } catch (error) {
       this.stopTypingForEvents(active.events)
+      if (queue.preparing && error instanceof SubmissionDeferred) {
+        const pending = queue.preparing
+        await this.state.mutate((state) => {
+          state.preparations[pending.eventId] = pending
+        })
+      }
+      if (queue.preparing && this.state.snapshot().preparations[queue.preparing.eventId]) throw error
       if (conversation) this.log.warn('[inkbox] conversation outcome unavailable')
       else this.log.error('[inkbox] inbound turn failed', error)
-      if (conversation && !conversation.dispatched() && !active.abort.signal.aborted && !this.closing)
+      if (conversation?.rejected() && !active.abort.signal.aborted && !this.closing)
         error = new ModelTurnError(
           'Conversation unavailable',
           'model_unavailable',
@@ -1391,6 +1526,7 @@ export class Gateway {
   }
 
   resumeDeliveries(): void {
+    for (const pending of Object.values(this.state.snapshot().preparations)) this.enqueueConversation(pending)
     for (const [deliveryId, pending] of Object.entries(this.state.snapshot().deliveries)) {
       this.scheduleDelivery(deliveryId, Math.max(0, pending.nextAttemptAt - Date.now()))
     }

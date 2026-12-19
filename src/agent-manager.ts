@@ -14,6 +14,9 @@ import type { ResolvedConfig } from './config.js'
 import { classifyModelFailure, ModelTurnError, refusalReply } from './model-failure.js'
 import type { RouteRecord, StateStore } from './state.js'
 
+/** Only thrown when the durable fence committed but followup has not been called. */
+export class SubmissionDeferred extends Error {}
+
 interface ManagedAgent {
   handle: AgentHandle
   routeKey: string
@@ -91,13 +94,25 @@ export class AgentManager {
   async runMessage(
     routeKey: string,
     input: UserMessage,
-    options: { failOnError?: boolean; signal?: AbortSignal; requireEmptyInbox?: boolean },
+    options: {
+      failOnError?: boolean
+      signal?: AbortSignal
+      requireEmptyInbox?: boolean
+      beforeSubmit?: () => Promise<void>
+      current?: () => boolean
+    },
   ): Promise<string> {
     const { signal } = options
     const agent = await this.get(routeKey)
     await agent.whenIdle()
     signal?.throwIfAborted()
     if (options.requireEmptyInbox && agent.inbox.hasPending) throw new Error('Conversation has pending input')
+    if (options.beforeSubmit) {
+      await options.beforeSubmit()
+      // The disk write yielded control. Recheck synchronously before followup.
+      if (signal?.aborted || agent.inbox.hasPending || options.current?.() === false)
+        throw new SubmissionDeferred()
+    }
     const firstSeq = agent.session.seq
     agent.followup(input)
     const cancel = () => agent.cancel({ kind: 'hook', reason: 'inkbox turn aborted' })
