@@ -110,7 +110,8 @@ and routes inbound email, SMS, iMessage, calls, and A2A events into persistent D
 ## Hosted conversations
 
 On compatible hosts, the plugin passes earlier messages to the model as read-only
-background for a single turn. Only the current request starts a turn. A host
+background for a single turn. These turns use a session specific to the
+conversation and its access scope. Only the current request starts a turn. A host
 that cannot keep this background out of its saved session must leave this
 feature disabled. Ordinary webhook delivery stays available.
 

@@ -148,10 +148,6 @@ export class Gateway {
   private closing = false
   private voiceNotes: VoiceNoteInbox | undefined
   private slackConnection: Exclude<SlackStatus, 'disabled'> = 'unverified'
-  private readonly initialTurns = new WeakMap<
-    PendingConversation,
-    Awaited<ReturnType<typeof persistentTurn>>
-  >()
   private readonly queues = new Map<string, Queue>()
   private readonly latestTargets = new Map<string, ReplyTarget>()
   private readonly prompts = new PendingPrompts()
@@ -428,7 +424,13 @@ export class Gateway {
 
   private nativeConversationEvent(turn: Awaited<ReturnType<typeof persistentTurn>>) {
     const event = conversationEvent(turn.live, this.state.snapshot().routingKey)
-    return event && turn.liveIds.length === 1 && event.messageId === turn.liveIds[0] ? event : undefined
+    if (!event || turn.liveIds.length !== 1 || event.messageId !== turn.liveIds[0]) return
+    // Keep native route validation, but never open a contact's unscoped or
+    // differently authorized transcript for a hosted conversation.
+    const routeKey = createHash('sha256')
+      .update(JSON.stringify([event.routeKey, turn.key]))
+      .digest('hex')
+    return { ...event, routeKey: `conversation:${routeKey}`, ordinaryRoute: event.routeKey }
   }
 
   private async dispatchConversation(payload: Record<string, unknown>, arrival: number): Promise<Response> {
@@ -463,22 +465,35 @@ export class Gateway {
       state.conversationEvents[id] = source
       state.seen[id] = Date.now()
       // An approval answer must never be replayed as a new user turn.
-      if (pending && this.prompts.active(pending.routeKey)) return 'answer'
+      if (event) {
+        if (this.prompts.active(event.routeKey)) return { answer: event.routeKey }
+        // An ordinary prompt may still be open when the host switches modes.
+        const target = this.latestTargets.get(event.ordinaryRoute)
+        if (
+          target &&
+          'conversationId' in target &&
+          target.conversationId &&
+          target.channel === event.target.channel &&
+          'conversationId' in event.target &&
+          target.conversationId === event.target.conversationId &&
+          this.prompts.active(event.ordinaryRoute)
+        )
+          return { answer: event.ordinaryRoute }
+      }
       if (pending) state.preparations[id] = pending
       return 'accepted'
     })
     if (admission === 'duplicate') return new Response('Duplicate', { status: 200 })
     if (event && pending) {
       this.latestTargets.set(event.routeKey, event.target)
-      if (admission === 'answer') {
-        const consumed = this.prompts.tryConsume(event.routeKey, event, event.replyText.trim(), arrival)
+      if (typeof admission === 'object') {
+        const consumed = this.prompts.tryConsume(admission.answer, event, event.replyText.trim(), arrival)
         await this.state.mutate((state) => {
           if (consumed) state.replied[id] = Date.now()
           else state.preparations[id] = pending
         })
         if (consumed) return new Response('Accepted', { status: 202 })
       }
-      this.initialTurns.set(pending, turn)
       this.enqueueConversation(pending)
       return new Response('Accepted', { status: 202 })
     }
@@ -1186,10 +1201,9 @@ export class Gateway {
 
   private async prepareConversation(pending: PendingConversation, queue: Queue) {
     const { eventId, routeKey, reference } = pending
-    const initial = this.initialTurns.get(pending)
-    this.initialTurns.delete(pending)
     try {
-      const turn = initial ?? (await refreshTurn(reference, this.identity))
+      // The owner may have held even the first dispatch in its durable inbox.
+      const turn = await refreshTurn(reference, this.identity)
       const event = this.nativeConversationEvent(turn)
       if (
         !event ||

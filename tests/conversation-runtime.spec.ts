@@ -50,9 +50,10 @@ function item(id: string, text: string, outbound = false) {
     text,
   }
 }
+const sources = new Map<string, unknown>()
 function delivery(letter: string, id: string, text: string, history: ReturnType<typeof item>[] = []) {
   const event = `evt_${letter.repeat(64)}`
-  return {
+  const payload = {
     id: event,
     event_type: 'imessage.received',
     data: { message: { id, content: text, sender_number: sender, conversation_id: 'thread' } },
@@ -81,6 +82,8 @@ function delivery(letter: string, id: string, text: string, history: ReturnType<
       },
     },
   }
+  sources.set(event, payload)
+  return payload
 }
 
 class Capture extends LlmAdapter {
@@ -115,7 +118,7 @@ async function open(stateDir: string, adapter: LlmAdapter) {
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(AgentLoop)
   const sendIMessage = vi.fn(async () => ({ id: 'outbound' }))
-  const refreshHostedConversation = vi.fn<() => Promise<unknown>>()
+  const refreshHostedConversation = vi.fn(async ({ eventId }: { eventId: string }) => sources.get(eventId))
   const runtime = {
     getIdentity: async () => ({
       refreshHostedConversation,
@@ -147,6 +150,7 @@ async function open(stateDir: string, adapter: LlmAdapter) {
 }
 
 afterEach(() => {
+  sources.clear()
   vi.unstubAllEnvs()
   vi.unstubAllGlobals()
 })
@@ -406,7 +410,7 @@ it('sends separate background and live messages through the native chat adapter'
   }
 })
 
-it.skipIf(!available)('keeps the ordinary session and visibly settles a rejected first request', async () => {
+it.skipIf(!available)('answers a pending prompt without inheriting ordinary history', async () => {
   const root = await mkdtemp(join(tmpdir(), 'conversation-'))
   vi.stubEnv('HOME', root)
   vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
@@ -429,8 +433,9 @@ it.skipIf(!available)('keeps the ordinary session and visibly settles a rejected
     const next = delivery('b', 'two', 'hydrated')
     await host.gateway.dispatchVerified(next, 'inkbox')
     await vi.waitFor(() => expect(host.gateway.eventState(next.id)).toBe('completed'))
-    expect(adapter.requests[1]?.sessionId).toBe(adapter.requests[0]?.sessionId)
-    expect(host.ctx.sessions.list()).toHaveLength(1)
+    expect(adapter.requests[1]?.sessionId).not.toBe(adapter.requests[0]?.sessionId)
+    expect(JSON.stringify(adapter.requests[1]?.messages)).not.toContain('ordinary')
+    expect(host.ctx.sessions.list()).toHaveLength(2)
     const last = delivery('c', 'three', 'oversize'.repeat(12000))
     await host.gateway.dispatchVerified(last, 'inkbox')
     await vi.waitFor(() =>
@@ -501,7 +506,7 @@ it.skipIf(!available).each([true, false])(
     try {
       const get = vi.spyOn(host.gateway.agents, 'get').mockRejectedValue(new Error('session unavailable'))
       const event = delivery('c', 'three', 'hello')
-      for (let i = 0; i < 4; i++) host.refreshHostedConversation.mockResolvedValueOnce(event)
+      for (let i = 0; i < 5; i++) host.refreshHostedConversation.mockResolvedValueOnce(event)
       if (allowed) host.refreshHostedConversation.mockResolvedValueOnce(event)
       else host.refreshHostedConversation.mockRejectedValueOnce({ statusCode: 410 })
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
@@ -557,3 +562,34 @@ it.skipIf(!available)(
     }
   },
 )
+
+it.skipIf(!available)('refreshes the first delivery and isolates changes of thread and access', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+  vi.stubEnv('HOME', root)
+  vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+  const adapter = new Capture()
+  const host = await open(root, adapter)
+  try {
+    const first = delivery('a', 'first', 'initial request')
+    first.hosted_delivery.conversation.facts = ['expired fact']
+    host.refreshHostedConversation.mockResolvedValueOnce(
+      delivery('a', 'first', 'initial request', [item('earlier', 'current background')]),
+    )
+    const other = delivery('b', 'second', 'another thread')
+    other.data.message.conversation_id = other.hosted_delivery.conversation.conversation_id = 'other'
+    const narrowed = delivery('c', 'third', 'narrower access')
+    narrowed.hosted_delivery.conversation.scope_revision = 'two'
+    for (const event of [first, other, narrowed]) {
+      expect((await host.gateway.dispatchVerified(event, 'inkbox')).status).toBe(202)
+      await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'))
+    }
+    expect(host.refreshHostedConversation).toHaveBeenCalledTimes(3)
+    expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('current background')
+    expect(JSON.stringify(adapter.requests)).not.toContain('expired fact')
+    expect(JSON.stringify(adapter.requests.slice(1))).not.toContain('initial request')
+    expect(new Set(adapter.requests.map((request) => request.sessionId)).size).toBe(3)
+  } finally {
+    await host.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
