@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.13 (unreleased)
+
+- Add support for scoped conversation turns in compatible hosted environments. Earlier messages are supplied separately from the live request. Isolated task replies stay on the incoming task.
+
 ## 0.2.12
 
 - Keep every tool name visible in large Inkbox catalogs. `inkbox_remote_tools` now lists names and short descriptions, and returns the full schema and annotations when given an exact name. This prevents DeepSeek Harness from hiding tools such as `inkbox_note_create` in the middle of an oversized results page.
