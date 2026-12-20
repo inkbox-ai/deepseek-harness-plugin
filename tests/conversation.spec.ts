@@ -258,7 +258,7 @@ describe.skipIf(!available)('hosted conversation', () => {
     expect(run_turn).not.toHaveBeenCalled()
   })
 
-  it.each(['completed', 'failed', 'input_required'])('closes the task callback after %s', async (state) => {
+  function taskFixture() {
     const { bundle, envelope } = sample('ephemeral', 'a2a.task.created')
     bundle.channel = 'a2a'
     envelope.data = {
@@ -269,6 +269,86 @@ describe.skipIf(!available)('hosted conversation', () => {
       caller: { identity_id: 'caller', organization_id: 'example' },
       sender: { identity_id: 'caller', organization_id: 'example' },
     }
+    return envelope
+  }
+
+  it('pages the triggering task and allows corrections only after pre-effect refusals', async () => {
+    const { runIsolated } = await import('../src/native-runtime.js')
+    const cursor = 'room:4:20'
+    const invalid = { error: 'invalid_arguments', reason: 'string_too_long', field: 'text' }
+    const busy = { error: 'temporarily_unavailable', retryable: true }
+    const results = [invalid, busy, { status: 'sent' }]
+    const broker = vi.fn(async (_id: string, name: string, args: Record<string, unknown>) => {
+      if (name === 'mcp') return { tools: [{ name: 'task_read' }, { name: 'task_reply' }] }
+      if (name === 'task_read') return args.cursor ? { text: 'earlier' } : { next_cursor: cursor }
+      return results.shift()
+    })
+    await runIsolated(taskFixture(), {
+      ...binding,
+      broker,
+      async run_turn(_, invoke) {
+        const target = { task_id: 'room' }
+        const first = (await invoke('first', 'task_read', target)) as { next_cursor: string }
+        expect(await invoke('older', 'task_read', { ...target, cursor: first.next_cursor })).toEqual({
+          text: 'earlier',
+        })
+        for (const cursor of [' ', 'x'.repeat(129), null])
+          await expect(invoke('bad', 'task_read', { ...target, cursor })).rejects.toThrow()
+        const reply = { ...target, state: 'completed', text: 'Done' }
+        for (const [reason, patch] of [
+          ['missing', {}],
+          ['string_type', { text: null }],
+          ['string_too_short', { text: '' }],
+          ['string_pattern_mismatch', { text: ' ' }],
+        ] as const) {
+          expect(await invoke(reason, 'task_reply', { ...target, state: 'completed', ...patch })).toEqual({
+            error: 'invalid_arguments',
+            reason,
+            field: 'text',
+          })
+          await expect(invoke(reason, 'task_reply', reply)).rejects.toThrow()
+        }
+        const sent = invoke('long', 'task_reply', { ...reply, text: 'x'.repeat(8001) })
+        await expect(invoke('concurrent', 'task_reply', reply)).rejects.toThrow()
+        expect(await sent).toEqual(invalid)
+        await expect(invoke('long', 'task_reply', reply)).rejects.toThrow()
+        expect(await invoke('shorter', 'task_reply', reply)).toEqual(busy)
+        expect(await invoke('retry', 'task_reply', reply)).toEqual({ status: 'sent' })
+        await expect(invoke('late', 'task_reply', reply)).rejects.toThrow()
+      },
+    })
+    expect(broker).toHaveBeenCalledTimes(6)
+    expect(new Set(broker.mock.calls.map(([id]) => id)).size).toBe(6)
+    expect(broker.mock.calls[2]?.[2]).toEqual({ task_id: 'room', cursor })
+  })
+
+  it('keeps the final slot reserved for uncertain broker outcomes', async () => {
+    for (const result of [
+      { error: 'invalid_arguments' },
+      { error: 'invalid_arguments', reason: 'missing', status: 'sent' },
+      { error: 'temporarily_unavailable', retryable: false },
+      { error: 'temporarily_unavailable', retryable: true, receipt: 'unknown' },
+      null,
+    ]) {
+      await runIsolated(taskFixture(), {
+        ...binding,
+        async broker(_, name) {
+          if (name === 'mcp') return { tools: [{ name: 'task_reply' }] }
+          if (!result) throw new Error('disconnected')
+          return result
+        },
+        async run_turn(_, invoke) {
+          const reply = { task_id: 'room', state: 'failed', text: 'Unable to continue' }
+          if (result) await invoke('first', 'task_reply', reply)
+          else await expect(invoke('first', 'task_reply', reply)).rejects.toThrow('disconnected')
+          await expect(invoke('second', 'task_reply', reply)).rejects.toThrow()
+        },
+      })
+    }
+  })
+
+  it.each(['completed', 'failed', 'input_required'])('closes the task callback after %s', async (state) => {
+    const envelope = taskFixture()
     const broker = catalog('task_read', 'task_reply', 'schedule', 'reply', 'mcp_other')
     let late: (() => Promise<unknown>) | undefined
     await runIsolated(envelope, {

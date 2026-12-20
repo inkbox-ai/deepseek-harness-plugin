@@ -326,6 +326,43 @@ function operation(execution: string, action: string) {
     .replace(/^(.{8})(.{4})(.{4})(.{4})(.+)$/, '$1-$2-$3-$4-$5')
 }
 
+// Report correctable errors without echoing private arguments or reserving a final reply.
+function replyError(args: Row) {
+  if (Object.keys(args).some((key) => !['task_id', 'state', 'text'].includes(key)))
+    return { error: 'invalid_arguments', reason: 'extra_forbidden' }
+  for (const field of ['state', 'text'])
+    if (!(field in args)) return { error: 'invalid_arguments', reason: 'missing', field }
+  if (
+    typeof args.state !== 'string' ||
+    !['working', 'input_required', 'completed', 'failed'].includes(args.state)
+  )
+    return { error: 'invalid_arguments', reason: 'literal_error', field: 'state' }
+  if (typeof args.text !== 'string')
+    return { error: 'invalid_arguments', reason: 'string_type', field: 'text' }
+  if (!args.text) return { error: 'invalid_arguments', reason: 'string_too_short', field: 'text' }
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: Match Python str.strip() on ASCII information separators.
+  if (!/[^\p{White_Space}\u001c-\u001f]/u.test(args.text))
+    return { error: 'invalid_arguments', reason: 'string_pattern_mismatch', field: 'text' }
+  return undefined
+}
+
+// Only explicit pre-effect broker refusals permit another final reply.
+function unstartedReply(result: unknown): boolean {
+  if (!row(result) || Object.getPrototypeOf(result) !== Object.prototype) return false
+  if (result.error === 'invalid_arguments')
+    return (
+      Object.keys(result).every((key) => ['error', 'reason', 'field'].includes(key)) &&
+      typeof result.reason === 'string' &&
+      !!result.reason.trim() &&
+      !('field' in result && (typeof result.field !== 'string' || !result.field.trim()))
+    )
+  return (
+    Object.keys(result).length === 2 &&
+    result.error === 'temporarily_unavailable' &&
+    result.retryable === true
+  )
+}
+
 /** The host supplies a fresh non-recording turn with no ambient tools. */
 export async function runIsolated(envelope: Row, options: IsolatedOptions): Promise<void> {
   const { bundle, live, prepareConversation } = await validate(
@@ -356,18 +393,21 @@ export async function runIsolated(envelope: Row, options: IsolatedOptions): Prom
   const allowed = new Set(tools)
   const seen = new Set<string>()
   let active = true
+  let finalReserved = false
   const invoke: Invoke = async (callId, name, args) => {
-    check(active && text(callId) && !seen.has(callId) && allowed.has(name) && row(args))
+    check(active && !finalReserved && text(callId) && !seen.has(callId) && allowed.has(name) && row(args))
     if (name === 'task_read' || name === 'task_reply') {
       check(args.task_id === bundle.conversation_id)
-      if (name === 'task_reply')
-        check(
-          Object.keys(args).length === 3 &&
-            text(args.text) &&
-            text(args.state) &&
-            ['working', 'input_required', 'completed', 'failed'].includes(args.state),
-        )
-      else check(Object.keys(args).length === 1)
+      if (name === 'task_read') {
+        check(Object.keys(args).every((key) => key === 'task_id' || key === 'cursor'))
+        if ('cursor' in args) check(text(args.cursor) && [...args.cursor].length <= 128)
+      } else {
+        const error = replyError(args)
+        if (error) {
+          seen.add(callId)
+          return error
+        }
+      }
     } else if (name === 'private_reply') {
       check(
         Object.keys(args).length === 3 &&
@@ -380,9 +420,12 @@ export async function runIsolated(envelope: Row, options: IsolatedOptions): Prom
       args = { name, arguments: args }
       name = 'mcp'
     }
-    if (name === 'task_reply' && args.state !== 'working') active = false
     seen.add(callId)
-    return options.broker(operation(bundle.execution_id, `tool:${callId}`), name, args)
+    const final = name === 'task_reply' && args.state !== 'working'
+    if (final) finalReserved = true
+    const result = await options.broker(operation(bundle.execution_id, `tool:${callId}`), name, args)
+    if (final && unstartedReply(result)) finalReserved = false
+    return result
   }
   try {
     await options.run_turn(
