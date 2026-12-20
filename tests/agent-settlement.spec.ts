@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { MODEL_REFUSAL_REPLIES } from '@inkbox/sdk'
 import { expect, it, vi } from 'vitest'
-import { AgentManager, settleAgent, SubmissionDeferred } from '../src/agent-manager.js'
+import { AgentManager, SubmissionDeferred, settleAgent } from '../src/agent-manager.js'
 import { ModelTurnError } from '../src/model-failure.js'
 import { REFUSAL_REASONS, REFUSALS, refusedTurnError } from './fixtures/model-refusals.js'
 
