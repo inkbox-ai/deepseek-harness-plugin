@@ -190,23 +190,17 @@ function context(prepared: Prepared): string {
 }
 
 interface NativeSession {
-  known_ids: readonly (readonly string[])[]
-  budget: number
-  submit(live: Live, transientContext: string): Promise<void>
+  submit(live: Live, refresh: () => Promise<ConversationContext>): Promise<void>
 }
 
 export interface ConversationContext {
   history: HistoryItem[]
-  render(knownIds: NativeSession['known_ids'], budget: number): string
+  render(knownIds: readonly (readonly string[])[], budget: number): string
 }
 
 export interface ConversationRuntime {
   /** Hold the active session through submission. Never record transient context. */
-  withSession(
-    key: string,
-    turn: (session: NativeSession) => Promise<void>,
-    context: ConversationContext,
-  ): Promise<void>
+  withSession(key: string, turn: (session: NativeSession) => Promise<void>, revision?: string): Promise<void>
 }
 
 export async function persistentTurn(
@@ -217,6 +211,7 @@ export async function persistentTurn(
   const { bundle, live, prepareConversation } = await validate(envelope, 'persistent', activation, identity)
   const key = prepareConversation(bundle, { budget: 0 }).session_key
   const { conversationReference } = await sdk()
+  const revision = bundle.history.find((item) => item.id === bundle.live_ids[0])?.revision
   const background: ConversationContext = {
     history: bundle.history,
     render: (knownIds, budget) => context(prepareConversation(bundle, { knownIds, budget })),
@@ -228,14 +223,9 @@ export async function persistentTurn(
     key,
     liveIds: bundle.live_ids,
     channel: bundle.channel,
-    run: (runtime: ConversationRuntime, route = key) =>
-      runtime.withSession(
-        route,
-        async (session) => {
-          await session.submit(live, background.render(session.known_ids, session.budget))
-        },
-        background,
-      ),
+    background,
+    run: (runtime: ConversationRuntime, refresh: () => Promise<ConversationContext>, route = key) =>
+      runtime.withSession(route, (session) => session.submit(live, refresh), revision),
   }
 }
 
@@ -327,7 +317,12 @@ function operation(execution: string, action: string) {
 }
 
 // Report correctable errors without echoing private arguments or reserving a final reply.
-function replyError(args: Row) {
+function taskError(name: string, args: Row) {
+  if (name === 'task_read') {
+    check(Object.keys(args).every((key) => key === 'task_id' || key === 'cursor'))
+    if ('cursor' in args) return stringError('cursor', args.cursor)
+    return undefined
+  }
   if (Object.keys(args).some((key) => !['task_id', 'state', 'text'].includes(key)))
     return { error: 'invalid_arguments', reason: 'extra_forbidden' }
   for (const field of ['state', 'text'])
@@ -337,12 +332,17 @@ function replyError(args: Row) {
     !['working', 'input_required', 'completed', 'failed'].includes(args.state)
   )
     return { error: 'invalid_arguments', reason: 'literal_error', field: 'state' }
-  if (typeof args.text !== 'string')
-    return { error: 'invalid_arguments', reason: 'string_type', field: 'text' }
-  if (!args.text) return { error: 'invalid_arguments', reason: 'string_too_short', field: 'text' }
+  return stringError('text', args.text)
+}
+
+function stringError(field: 'cursor' | 'text', value: unknown) {
+  if (typeof value !== 'string') return { error: 'invalid_arguments', reason: 'string_type', field }
+  if (!value) return { error: 'invalid_arguments', reason: 'string_too_short', field }
+  if (field === 'cursor' && [...value].length > 128)
+    return { error: 'invalid_arguments', reason: 'string_too_long', field }
   // biome-ignore lint/suspicious/noControlCharactersInRegex: Match Python str.strip() on ASCII information separators.
-  if (!/[^\p{White_Space}\u001c-\u001f]/u.test(args.text))
-    return { error: 'invalid_arguments', reason: 'string_pattern_mismatch', field: 'text' }
+  if (!/[^\p{White_Space}\u001c-\u001f]/u.test(value))
+    return { error: 'invalid_arguments', reason: 'string_pattern_mismatch', field }
   return undefined
 }
 
@@ -398,15 +398,10 @@ export async function runIsolated(envelope: Row, options: IsolatedOptions): Prom
     check(active && !finalReserved && text(callId) && !seen.has(callId) && allowed.has(name) && row(args))
     if (name === 'task_read' || name === 'task_reply') {
       check(args.task_id === bundle.conversation_id)
-      if (name === 'task_read') {
-        check(Object.keys(args).every((key) => key === 'task_id' || key === 'cursor'))
-        if ('cursor' in args) check(text(args.cursor) && [...args.cursor].length <= 128)
-      } else {
-        const error = replyError(args)
-        if (error) {
-          seen.add(callId)
-          return error
-        }
+      const error = taskError(name, args)
+      if (error) {
+        seen.add(callId)
+        return error
       }
     } else if (name === 'private_reply') {
       check(

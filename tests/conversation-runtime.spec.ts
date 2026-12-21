@@ -7,6 +7,7 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import DefaultModel from '@deepseek-ai/dsh-agent-default-model'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import LlmRuntime, {
+  CallId,
   createUserMessage,
   type GenerateOptions,
   LlmAdapter,
@@ -223,6 +224,54 @@ it.skipIf(!available)(
   },
 )
 
+it.skipIf(!available)('refreshes each tool step and drops erased or unavailable background', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+  vi.stubEnv('HOME', root)
+  vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+  const event = delivery('a', 'one', 'live question', [item('old', 'prior detail')])
+  const bundle = event.hosted_delivery.conversation
+  bundle.memories.push('erased note')
+  class Steps extends Capture {
+    override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+      if (this.requests.length === 3) {
+        yield* super.stream(request)
+        return
+      }
+      this.requests.push(request)
+      if (this.requests.length === 1) bundle.memories = []
+      if (this.requests.length === 2)
+        host.refreshHostedConversation.mockRejectedValueOnce(new Error('offline'))
+      if (this.requests.length === 3) bundle.scope_revision = 'changed'
+      const id = CallId(`call-${this.requests.length}`)
+      const name = 'lookup'
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: '{}' }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: '{}' } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    }
+  }
+  const adapter = new Steps()
+  const host = await open(root, adapter)
+  try {
+    const initial = structuredClone(event)
+    initial.hosted_delivery.conversation.memories = ['queued note']
+    host.refreshHostedConversation.mockResolvedValueOnce(initial)
+    expect((await host.gateway.dispatchVerified(initial, 'inkbox')).status).toBe(202)
+    await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'))
+    expect(host.refreshHostedConversation).toHaveBeenCalledTimes(5)
+    expect(adapter.requests).toHaveLength(4)
+    expect(JSON.stringify(adapter.requests)).not.toContain('queued note')
+    expect(JSON.stringify(adapter.requests[0])).toContain('erased note')
+    expect(JSON.stringify(adapter.requests[1])).toContain('prior detail')
+    expect(JSON.stringify(adapter.requests.slice(1))).not.toContain('erased note')
+    expect(JSON.stringify(adapter.requests.slice(2))).not.toContain('prior detail')
+    expect(host.sendIMessage).toHaveBeenCalledOnce()
+  } finally {
+    await host.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 it('holds pending native inputs across restart and keeps failed request data out of replay', async () => {
   const root = await mkdtemp(join(tmpdir(), 'conversation-'))
   vi.stubEnv('HOME', root)
@@ -231,13 +280,12 @@ it('holds pending native inputs across restart and keeps failed request data out
   const run = async (id: string) => {
     const runtime = host.gateway.conversationRuntime
     if (!runtime) throw new Error('Missing runtime')
-    await runtime.withSession(
-      'thread',
-      async (session) => {
-        await session.submit(delivery('d', id, 'question'), 'temporary detail')
-      },
-      { history: [], render: () => '' },
-    )
+    await runtime.withSession('thread', async (session) => {
+      await session.submit(delivery('d', id, 'question'), async () => ({
+        history: [],
+        render: () => 'temporary detail',
+      }))
+    })
   }
   try {
     adapter.fail = true
@@ -289,13 +337,19 @@ it('serializes overlapping inputs and matches receipts only on the current nativ
     const history = [item('one', 'first question'), item('two', 'second question')]
     const known: unknown[] = []
     const run = async (letter: string, id: string, text: string, revision = '1') => {
+      const current = history.map((entry) => ({ ...entry, revision }))
       await runtime.withSession(
         'thread',
         async (session) => {
-          known.push(session.known_ids)
-          await session.submit(delivery(letter, id, text), `temporary ${id}`)
+          await session.submit(delivery(letter, id, text), async () => ({
+            history: current,
+            render: (ids) => {
+              known.push(ids)
+              return `temporary ${id}`
+            },
+          }))
         },
-        { history: history.map((entry) => ({ ...entry, revision })), render: () => '' },
+        revision,
       )
     }
     await Promise.all([run('a', 'one', 'first question'), run('b', 'two', 'second question')])
@@ -342,14 +396,10 @@ it('refits background only at the adapter and leaves the native request immutabl
       replayable.push(options)
       return next()
     })
-    const render = vi.fn(() => 'short background')
-    await runtime.withSession(
-      'thread',
-      async (session) => {
-        await session.submit(delivery('a', 'one', 'live question'), 'oversize'.repeat(9000))
-      },
-      { history: [], render },
-    )
+    const render = vi.fn(() => 'short background').mockReturnValueOnce('oversize'.repeat(9000))
+    await runtime.withSession('thread', async (session) => {
+      await session.submit(delivery('a', 'one', 'live question'), async () => ({ history: [], render }))
+    })
     expect(render).toHaveBeenCalledWith([], 4000)
     expect(replayable).toHaveLength(1)
     expect(Object.isFrozen(replayable[0]?.messages)).toBe(true)
@@ -385,13 +435,12 @@ it('sends separate background and live messages through the native chat adapter'
     const runtime = host.gateway.conversationRuntime
     if (!runtime) throw new Error('Missing runtime')
     for (const id of ['a', 'b']) {
-      await runtime.withSession(
-        'thread',
-        async (session) => {
-          await session.submit(delivery(id, id, 'live question'), id === 'a' ? 'read-only background' : '')
-        },
-        { history: [], render: () => '' },
-      )
+      await runtime.withSession('thread', async (session) => {
+        await session.submit(delivery(id, id, 'live question'), async () => ({
+          history: [],
+          render: () => (id === 'a' ? 'read-only background' : ''),
+        }))
+      })
     }
     expect(wire).toHaveLength(2)
     expect(wire[0]?.messages.slice(-2)).toEqual([
@@ -584,7 +633,7 @@ it.skipIf(!available)('refreshes the first delivery and isolates changes of thre
       expect((await host.gateway.dispatchVerified(event, 'inkbox')).status).toBe(202)
       await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'))
     }
-    expect(host.refreshHostedConversation).toHaveBeenCalledTimes(3)
+    expect(host.refreshHostedConversation).toHaveBeenCalledTimes(6)
     expect(JSON.stringify(adapter.requests[0]?.messages)).toContain('current background')
     expect(JSON.stringify(adapter.requests)).not.toContain('expired fact')
     expect(JSON.stringify(adapter.requests.slice(1))).not.toContain('initial request')
@@ -625,7 +674,7 @@ it.skipIf(!available)('moves pending work to the refreshed lane and rechecks it 
     host.refreshHostedConversation.mockResolvedValue(fresh)
     host.gateway.resumeDeliveries()
     await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'), { timeout: 4000 })
-    expect(host.refreshHostedConversation).toHaveBeenCalledOnce()
+    expect(host.refreshHostedConversation).toHaveBeenCalledTimes(2)
     expect(host.sendIMessage).toHaveBeenCalledOnce()
     expect(adapter.requests).toHaveLength(2)
     expect(adapter.requests[1]?.sessionId).not.toBe(adapter.requests[0]?.sessionId)

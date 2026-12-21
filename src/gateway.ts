@@ -500,7 +500,11 @@ export class Gateway {
     this.conversationTurns.add(id)
     const run = async () => {
       try {
-        await turn.run(runtime)
+        await turn.run(runtime, async () => {
+          const current = await refreshTurn(turn.reference, this.identity)
+          if (current.key !== turn.key || this.closing) throw new InvalidConversation()
+          return current.background
+        })
         await this.state.mutate((state) => {
           state.replied[id] = Date.now()
         })
@@ -1222,7 +1226,17 @@ export class Gateway {
       }
       if (event.typingConversationId) this.startTyping(event.typingConversationId)
       try {
-        await turn.run(this.conversationRuntime, routeKey)
+        await turn.run(
+          this.conversationRuntime,
+          async () => {
+            const current = await refreshTurn(reference, this.identity)
+            const source = this.nativeConversationEvent(current)
+            if (this.closing || source?.eventId !== eventId || source.routeKey !== routeKey)
+              throw new InvalidConversation()
+            return current.background
+          },
+          routeKey,
+        )
       } finally {
         this.stopTypingForEvents([event])
       }

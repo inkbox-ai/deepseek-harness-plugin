@@ -121,23 +121,24 @@ describe.skipIf(!available)('hosted conversation', () => {
   it.each([0, 1, 3, 0])('uses only the %i active pairs', async (count) => {
     const { envelope } = sample('persistent')
     const turn = await persistentTurn(envelope, binding.identity_id, binding.activation_id)
+    const known = [...Array.from({ length: count }, (_, i) => [`m${i}`, '1']), ['m2', 'old']]
+    const refresh = vi.fn(async () => turn.background)
     const submit = vi.fn(async () => {})
-    await turn.run({
-      withSession: async (key, run) => {
-        expect(key).toHaveLength(64)
-        await run({
-          known_ids: [...Array.from({ length: count }, (_, i) => [`m${i}`, '1']), ['m2', 'old']],
-          budget: 8000,
-          submit,
-        })
+    await turn.run(
+      {
+        withSession: async (key, run) => {
+          expect(key).toHaveLength(64)
+          await run({ submit })
+        },
       },
-    })
+      refresh,
+    )
     expect(submit).toHaveBeenCalledOnce()
     expect(submit).toHaveBeenCalledWith(
       { id: envelope.id, event_type: envelope.event_type, data: envelope.data },
-      count === 3 ? '' : expect.stringContaining('Same'),
+      refresh,
     )
-    const context = String(submit.mock.calls[0]?.at(1))
+    const context = (await refresh()).render(known, 8000)
     expect(context.match(/Same/g)?.length ?? 0).toBe(3 - count)
     expect(context).not.toContain('Question')
   })
@@ -288,12 +289,25 @@ describe.skipIf(!available)('hosted conversation', () => {
       broker,
       async run_turn(_, invoke) {
         const target = { task_id: 'room' }
+        await expect(invoke('other', 'task_read', { task_id: 'other', cursor: null })).rejects.toThrow()
+        for (const [reason, cursor] of [
+          ['string_type', null],
+          ['string_too_short', ''],
+          ['string_pattern_mismatch', ' '],
+          ['string_too_long', 'x'.repeat(129)],
+        ] as const) {
+          const id = `cursor-${reason}`
+          expect(await invoke(id, 'task_read', { ...target, cursor })).toEqual({
+            error: 'invalid_arguments',
+            reason,
+            field: 'cursor',
+          })
+          await expect(invoke(id, 'task_read', target)).rejects.toThrow()
+        }
         const first = (await invoke('first', 'task_read', target)) as { next_cursor: string }
         expect(await invoke('older', 'task_read', { ...target, cursor: first.next_cursor })).toEqual({
           text: 'earlier',
         })
-        for (const cursor of [' ', 'x'.repeat(129), null])
-          await expect(invoke('bad', 'task_read', { ...target, cursor })).rejects.toThrow()
         const reply = { ...target, state: 'completed', text: 'Done' }
         for (const [reason, patch] of [
           ['missing', {}],
@@ -489,7 +503,7 @@ describe.skipIf(!available)('hosted conversation', () => {
       expect((await gateway.dispatchVerified(envelope, 'inkbox')).status).toBe(503)
       const submit = vi.fn(async () => {})
       gateway.conversationRuntime = {
-        withSession: async (_key, turn) => turn({ known_ids: [], budget: 8000, submit }),
+        withSession: async (_key, turn) => turn({ submit }),
       }
       expect((await webhook('example')).status).toBe(202)
       expect((await gateway.dispatchVerified(envelope, 'inkbox')).status).toBe(200)

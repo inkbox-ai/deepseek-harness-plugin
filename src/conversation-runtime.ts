@@ -81,8 +81,8 @@ function knownIds(messages: Message[], history: HistoryItem[], replies: Record<s
 interface ActiveTurn {
   agent: Agent
   input: UserMessage
-  background: string
-  resize: (budget: number) => string
+  refresh: () => Promise<ConversationContext>
+  replies: Record<string, string> | undefined
   generation: number
   signal?: AbortSignal
   projecting: boolean
@@ -153,13 +153,26 @@ export class NativeConversationRuntime implements ConversationRuntime {
       throw new Error('Conversation changed during submission')
     if (!window || !request.maxTokens) throw new Error('Conversation model capacity unavailable')
     const remaining = window - request.maxTokens - Buffer.byteLength(JSON.stringify(request))
-    let background = active.background
     const messages = request.messages.slice()
     if (remaining < 0) throw new Error('Conversation exceeds the available model context')
-    if (background) {
+    // Refresh even when the previous request had no background. A failed
+    // lookup must never reuse a projection from an earlier step.
+    const context = await active.refresh().catch(() => undefined)
+    if (
+      !request.sessionId ||
+      this.turns.get(request.sessionId) !== active ||
+      request.signal !== active.signal ||
+      active.signal.aborted ||
+      active.agent.session.surface.replaceGeneration !== active.generation
+    )
+      throw new Error('Conversation changed during submission')
+    if (context) {
+      const known = knownIds(messages.slice(0, index), context.history, active.replies)
       // Refit against the assembled prompt and tools, including the JSON string escaping.
       let budget = 8000
       for (;;) {
+        const background = context.render(known, budget)
+        if (!background) break
         const recall = createUserMessage({
           content: [{ type: 'text', text: background }],
           source: { kind: 'plugin', plugin: 'inkbox', form: 'recall' },
@@ -170,8 +183,6 @@ export class NativeConversationRuntime implements ConversationRuntime {
         }
         if (!budget) throw new Error('Conversation exceeds the available model context')
         budget = Math.floor(Math.min(budget, remaining) / 2)
-        background = active.resize(budget)
-        if (!background) break
       }
     }
     const projected = deepFreeze({ ...request, messages })
@@ -193,7 +204,7 @@ export class NativeConversationRuntime implements ConversationRuntime {
   async withSession(
     route: string,
     turn: Parameters<ConversationRuntime['withSession']>[1],
-    context: ConversationContext,
+    revision?: string,
   ) {
     const previous = this.lanes.get(route) ?? Promise.resolve()
     const work = previous.then(async () => {
@@ -208,11 +219,8 @@ export class NativeConversationRuntime implements ConversationRuntime {
         throw new Error('Conversation session unavailable')
       const generation = session.surface.replaceGeneration
       const state = this.state.snapshot()
-      const known = knownIds(session.deriveMessages(), context.history, state.routes[route]?.replies)
       await turn({
-        known_ids: known,
-        budget: 8000,
-        submit: async (live, background) => {
+        submit: async (live, refresh) => {
           const event = conversationEvent(live, state.routingKey)
           if (!event) throw new Error('Conversation channel unavailable')
           // A compacted input no longer supplies context, but still proves submission.
@@ -222,7 +230,6 @@ export class NativeConversationRuntime implements ConversationRuntime {
             if (receipt && (receipt.id === event.messageId || receipt.eventId === live.id))
               throw new AlreadySubmitted('Conversation input already submitted')
           }
-          const revision = context.history.find((item) => item.id === event.messageId)?.revision
           const input = createUserMessage({
             content: [{ type: 'text', text: renderChannelEvent(event, this.config) }],
             source: {
@@ -240,8 +247,8 @@ export class NativeConversationRuntime implements ConversationRuntime {
           const active: ActiveTurn = {
             agent,
             input,
-            background,
-            resize: (budget) => context.render(known, budget),
+            refresh,
+            replies: state.routes[route]?.replies,
             generation,
             projecting: false,
             dispatched: false,
