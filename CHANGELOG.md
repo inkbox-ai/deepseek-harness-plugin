@@ -2,6 +2,7 @@
 
 ## 0.2.13 (unreleased)
 
+- Handle delivery feedback and iMessage reactions in isolated turns bound to the original conversation.
 - Add support for scoped conversation turns in compatible hosted environments. Earlier messages are supplied separately from the live request. Isolated task replies stay on the incoming task.
 
 ## 0.2.12

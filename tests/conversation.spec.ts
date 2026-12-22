@@ -118,6 +118,49 @@ const available = await import(sdkModule).then(
 )
 
 describe.skipIf(!available)('hosted conversation', () => {
+  it.each([
+    ['imessage.delivered', 'imessage'],
+    ['imessage.delivery_failed', 'imessage'],
+    ['imessage.reaction_received', 'imessage'],
+    ['message.bounced', 'email'],
+    ['message.failed', 'email'],
+    ['text.delivery_failed', 'sms'],
+    ['slack.message_send_failed', 'slack'],
+    ['whatsapp.delivery_failed', 'whatsapp'],
+  ])('binds isolated %s to the original message', async (event_type, channel) => {
+    const { envelope, bundle } = sample('ephemeral', event_type)
+    bundle.channel = channel
+    const feedback = { message_id: 'm3', conversation_id: 'room' }
+    if (event_type === 'imessage.reaction_received') {
+      Object.assign(feedback, { reaction_id: 'reaction', reactor: 'Alex', reaction: 'like' })
+    }
+    envelope.data = { feedback }
+    const broker = catalog('reply', 'task_reply')
+    const run_turn = vi.fn(async () => {})
+    const options = { ...binding, broker, run_turn }
+    await runIsolated(envelope, options)
+    expect(run_turn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        live: { id: envelope.id, event_type, data: envelope.data },
+        tools: ['reply'],
+      }),
+      expect.any(Function),
+    )
+    for (const patch of [
+      { live_ids: ['other'] },
+      { conversation_id: 'other' },
+      { channel: 'call' },
+      { mode: 'persistent' },
+      { scope_revision: 'other' },
+    ]) {
+      const mismatched = structuredClone(envelope)
+      Object.assign(mismatched.hosted_delivery.conversation, patch)
+      await expect(runIsolated(mismatched, options)).rejects.toThrow()
+    }
+    expect(broker).toHaveBeenCalledOnce()
+    expect(run_turn).toHaveBeenCalledOnce()
+  })
+
   it.each([0, 1, 3, 0])('uses only the %i active pairs', async (count) => {
     const { envelope } = sample('persistent')
     const turn = await persistentTurn(envelope, binding.identity_id, binding.activation_id)

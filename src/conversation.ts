@@ -32,6 +32,7 @@ type Bundle = Binding & {
 
 // Load only for hosted conversations. Earlier SDKs still handle ordinary events.
 async function sdk(): Promise<{
+  runIsolatedConversation(envelope: Row, options: IsolatedOptions): Promise<void>
   validateConversation(raw: unknown): Bundle
   conversationReference(event: Row): string
   refreshConversation(
@@ -248,6 +249,17 @@ type IsolatedOptions = Binding & {
   ) => Promise<void>
 }
 
+const feedbackEvents = new Set([
+  'imessage.delivered',
+  'imessage.delivery_failed',
+  'imessage.reaction_received',
+  'message.bounced',
+  'message.failed',
+  'text.delivery_failed',
+  'slack.message_send_failed',
+  'whatsapp.delivery_failed',
+])
+
 const channels = new Map([
   ['message.received', 'email'],
   ['text.received', 'sms'],
@@ -365,6 +377,11 @@ function unstartedReply(result: unknown): boolean {
 
 /** The host supplies a fresh non-recording turn with no ambient tools. */
 export async function runIsolated(envelope: Row, options: IsolatedOptions): Promise<void> {
+  if (text(envelope.event_type) && feedbackEvents.has(envelope.event_type)) {
+    // The SDK verifies the original message and conversation before tool discovery.
+    check(text(envelope.id) && /^evt_[a-f0-9]{64}$/.test(envelope.id))
+    return (await sdk()).runIsolatedConversation(envelope, options)
+  }
   const { bundle, live, prepareConversation } = await validate(
     envelope,
     'ephemeral',
