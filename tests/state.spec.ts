@@ -74,6 +74,26 @@ describe('durable gateway state', () => {
     ).toBe('accepted')
   })
 
+  it('ignores malformed, unowned or settled preparations on restart', async () => {
+    const value = await store()
+    const document = JSON.parse(await readFile(value.path, 'utf8'))
+    const preparation = { routeKey: 'route', reference: 'ref', attempts: 1, dueAt: 0 }
+    for (const eventId of ['missing', 'answered', 'failed', 'pending', 'bad']) {
+      document.preparations[eventId] = { eventId, ...preparation }
+      if (eventId === 'missing') continue
+      document.conversationEvents[eventId] = `source-${eventId}`
+      document.seen[eventId] = Date.now()
+    }
+    document.replied.answered = Date.now()
+    document.failed.failed = { code: 'native_dispatch_failed', at: Date.now() }
+    document.preparations.bad.attempts = -1
+    await writeFile(value.path, JSON.stringify(document))
+    const resumed = new StateStore(value.path)
+    await resumed.initialize()
+    expect(resumed.snapshot().preparations).toEqual({ pending: { eventId: 'pending', ...preparation } })
+    expect(resumed.snapshot().failed.failed?.code).toBe('native_dispatch_failed')
+  })
+
   it('drops malformed pending deliveries while preserving valid state', async () => {
     const value = await store()
     const document = JSON.parse(await readFile(value.path, 'utf8'))

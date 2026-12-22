@@ -149,6 +149,7 @@ export function routeWebhook(
   if (eventType === 'imessage.received' || eventType === 'imessage.reaction_received') {
     const message = record(data.message)
     const reaction = record(data.reaction)
+    const messageId = text(message.id)
     const sender = text(message.sender_number) ?? text(message.remote_number) ?? text(reaction.remote_number)
     const conversationId = text(message.conversation_id) ?? text(reaction.conversation_id)
     if (sender === undefined || conversationId === undefined) return undefined
@@ -161,6 +162,9 @@ export function routeWebhook(
         : [text(message.content) ?? '(media message)', voiceNoteContext(message)].filter(Boolean).join('\n\n')
     return {
       eventId,
+      ...(messageId ? { messageId } : {}),
+      sender,
+      group: isGroup,
       routeKey,
       channel: 'imessage',
       context: `[inkbox:${isGroup ? 'group_imessage' : 'imessage'} from=${sender} conversation_id=${conversationId}]`,

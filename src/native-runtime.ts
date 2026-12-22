@@ -1,5 +1,6 @@
 export { AgentManager } from './agent-manager.js'
 export { resolveConfig } from './config.js'
+export { runIsolated } from './conversation.js'
 export { Gateway } from './gateway.js'
 export { RemoteTools } from './remote-tools.js'
 export { InkboxRuntime } from './runtime.js'

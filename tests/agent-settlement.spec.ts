@@ -2,7 +2,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { MODEL_REFUSAL_REPLIES } from '@inkbox/sdk'
 import { expect, it, vi } from 'vitest'
-import { AgentManager, settleAgent } from '../src/agent-manager.js'
+import { AgentManager, SubmissionDeferred, settleAgent } from '../src/agent-manager.js'
 import { ModelTurnError } from '../src/model-failure.js'
 import { REFUSAL_REASONS, REFUSALS, refusedTurnError } from './fixtures/model-refusals.js'
 
@@ -53,6 +53,7 @@ function fakeAgent() {
   })
   const agent = {
     session: { id: 'session', seq: 0, events: [] },
+    inbox: { hasPending: false },
     whenIdle: vi.fn(() => (submitted ? idle : Promise.resolve())),
     followup: vi.fn(() => {
       submitted = true
@@ -64,6 +65,25 @@ function fakeAgent() {
   vi.spyOn(manager, 'get').mockResolvedValue(agent as unknown as Agent)
   return { agent, manager }
 }
+
+it.each(['pending', 'changed'])(
+  'defers when the session becomes %s during the disk write',
+  async (reason) => {
+    const { agent, manager } = fakeAgent()
+    let current = true
+    await expect(
+      manager.runMessage('route', {} as never, {
+        requireEmptyInbox: true,
+        beforeSubmit: async () => {
+          if (reason === 'pending') agent.inbox.hasPending = true
+          else current = false
+        },
+        current: () => current,
+      }),
+    ).rejects.toBeInstanceOf(SubmissionDeferred)
+    expect(agent.followup).not.toHaveBeenCalled()
+  },
+)
 
 it('cancels the running turn when the run is aborted', async () => {
   const { agent, manager } = fakeAgent()

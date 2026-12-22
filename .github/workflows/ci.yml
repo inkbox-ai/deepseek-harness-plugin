@@ -22,3 +22,20 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm check
       - run: pnpm pack:check
+      - name: Check out the conversation SDK for recovery tests
+        uses: actions/checkout@v7
+        with:
+          repository: inkbox-ai/inkbox
+          ref: d12ab833f0cf8862fa4a150e511618073ae701da
+          path: .conversation-sdk
+          persist-credentials: false
+      - name: Require the conversation SDK and run native recovery tests
+        env:
+          INKBOX_REQUIRE_CONVERSATION: "1"
+        run: |
+          sdk="$PWD/.conversation-sdk/sdk/typescript"
+          npm ci --prefix "$sdk" --ignore-scripts
+          npm run build --prefix "$sdk"
+          ln -sfnT "$sdk" node_modules/@inkbox/sdk
+          node --input-type=module -e 'import { refreshConversation } from "@inkbox/sdk/conversation"'
+          pnpm exec vitest run --maxWorkers=1 tests/conversation.spec.ts tests/conversation-runtime.spec.ts

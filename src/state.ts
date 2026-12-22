@@ -8,9 +8,11 @@ import type { ReplyTarget } from './routing.js'
 export interface RouteRecord {
   sessionId: string
   created: boolean
+  replies?: Record<string, string>
 }
 
 export interface PendingDelivery {
+  nativeReply?: { routeKey: string; messageId: string }
   state?: 'ready' | 'submitted' | 'uncertain' | 'rejected' | 'quarantined'
   eventIds: string[]
   target: ReplyTarget
@@ -19,9 +21,18 @@ export interface PendingDelivery {
   nextAttemptAt: number
 }
 
-/** An event whose turn ended with a classified model failure. */
+/** Only the source reference and retry schedule survive preparation. */
+export interface PendingConversation {
+  eventId: string
+  routeKey: string
+  reference: string
+  attempts: number
+  dueAt: number
+}
+
+/** An event whose turn ended with a classified failure. */
 export interface FailedEvent {
-  code: ModelFailureCode
+  code: ModelFailureCode | 'native_dispatch_failed'
   at: number
 }
 
@@ -35,6 +46,9 @@ export interface GatewayState {
   version: 1
   routingKey: string
   routes: Record<string, RouteRecord>
+  preparations: Record<string, PendingConversation>
+  conversationEvents: Record<string, string>
+  conversationSources: Record<string, string>
   seen: Record<string, number>
   replied: Record<string, number>
   failed: Record<string, FailedEvent>
@@ -49,6 +63,9 @@ function freshState(): GatewayState {
     version: 1,
     routingKey: randomBytes(32).toString('base64url'),
     routes: {},
+    preparations: {},
+    conversationEvents: {},
+    conversationSources: {},
     seen: {},
     replied: {},
     failed: {},
@@ -67,6 +84,11 @@ function validate(value: unknown): GatewayState {
     version: 1,
     routingKey: raw.routingKey,
     routes: raw.routes && typeof raw.routes === 'object' ? raw.routes : {},
+    preparations: validatePreparations(raw),
+    conversationEvents: raw.conversationEvents ?? {},
+    conversationSources:
+      raw.conversationSources ??
+      Object.fromEntries(Object.entries(raw.conversationEvents ?? {}).map(([id, source]) => [source, id])),
     seen: raw.seen && typeof raw.seen === 'object' ? raw.seen : {},
     replied: raw.replied && typeof raw.replied === 'object' ? raw.replied : {},
     failed: validateFailed(raw.failed),
@@ -75,13 +97,44 @@ function validate(value: unknown): GatewayState {
   }
 }
 
+function validatePreparations(state: Partial<GatewayState>): Record<string, PendingConversation> {
+  const validated: Record<string, PendingConversation> = {}
+  for (const [id, pending] of Object.entries(state.preparations ?? {})) {
+    if (
+      !pending ||
+      pending.eventId !== id ||
+      !state.conversationEvents?.[id] ||
+      state.seen?.[id] === undefined ||
+      state.replied?.[id] !== undefined ||
+      state.failed?.[id] ||
+      state.deliveries?.[id] ||
+      typeof pending.routeKey !== 'string' ||
+      !pending.routeKey ||
+      typeof pending.reference !== 'string' ||
+      !pending.reference ||
+      !Number.isSafeInteger(pending.attempts) ||
+      pending.attempts < 0 ||
+      !Number.isSafeInteger(pending.dueAt) ||
+      pending.dueAt < 0
+    )
+      continue
+    const { eventId, routeKey, reference, attempts, dueAt } = pending
+    validated[id] = { eventId, routeKey, reference, attempts, dueAt }
+  }
+  return validated
+}
+
 function validateFailed(value: unknown): Record<string, FailedEvent> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return {}
   const validated: Record<string, FailedEvent> = {}
   for (const [id, candidate] of Object.entries(value)) {
     const raw = candidate as Partial<FailedEvent> | null
-    if (raw && MODEL_FAILURE_CODES.includes(raw.code as ModelFailureCode) && typeof raw.at === 'number')
-      validated[id] = { code: raw.code as ModelFailureCode, at: raw.at }
+    if (
+      raw &&
+      (raw.code === 'native_dispatch_failed' || MODEL_FAILURE_CODES.includes(raw.code as ModelFailureCode)) &&
+      typeof raw.at === 'number'
+    )
+      validated[id] = { code: raw.code as FailedEvent['code'], at: raw.at }
   }
   return validated
 }
@@ -195,9 +248,11 @@ export class StateStore {
 function prune(state: GatewayState, now: number): void {
   const cutoff = now - EMPTY_AGE_MS
   for (const table of [state.seen, state.replied]) {
-    for (const [key, timestamp] of Object.entries(table)) if (timestamp < cutoff) delete table[key]
+    for (const [key, timestamp] of Object.entries(table))
+      if (timestamp < cutoff && !state.conversationEvents[key]) delete table[key]
   }
-  for (const [key, failure] of Object.entries(state.failed)) if (failure.at < cutoff) delete state.failed[key]
+  for (const [key, failure] of Object.entries(state.failed))
+    if (failure.at < cutoff && !state.conversationEvents[key]) delete state.failed[key]
   for (const [key, receipt] of Object.entries(state.slackStops))
     if (receipt.at < cutoff) delete state.slackStops[key]
 }
