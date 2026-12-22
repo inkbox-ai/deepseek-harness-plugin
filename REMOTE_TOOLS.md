@@ -1,6 +1,6 @@
 # Remote tool behavior
 
-The plugin requires Inkbox SDK 0.7.54 or newer. Run `pnpm install --frozen-lockfile` to install the
+The plugin requires Inkbox SDK 0.7.63 or newer. Run `pnpm install --frozen-lockfile` to install the
 published SDK version in `pnpm-lock.yaml`.
 
 The supported native runtime is DeepSeek Harness 0.1.1-rc.2. Its tool schema language cannot represent
