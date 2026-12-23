@@ -1120,13 +1120,18 @@ export class Gateway {
     if (!route) return
     const active = this.queues.get(route)?.active
     if (!active?.events.some((event) => event.channel === 'email')) return
-    const count = active.events.length
     const first = active.events[0]
     const identity = this.identity
+    // A steer adds a step to this same native turn. Pin the event count per
+    // create so it fences in-flight writes and their retries, not later jobs.
+    const counts = new Map<string, number>()
     return {
       source:
-        count === 1 && first && !first.group ? { messageId: first.messageId, sender: first.sender } : {},
-      validate: (id: string) => {
+        active.events.length === 1 && first && !first.group
+          ? { messageId: first.messageId, sender: first.sender }
+          : {},
+      validate: (id: string, callId: string) => {
+        const count = counts.get(callId) ?? active.events.length
         if (
           !identity ||
           identity.id !== id ||
@@ -1139,6 +1144,8 @@ export class Gateway {
           this.queues.get(route)?.active !== active
         )
           throw new Error('The original email turn was retired')
+        counts.set(callId, count)
+        return count
       },
     }
   }

@@ -89,15 +89,32 @@ async function harness(
   } as unknown as InkboxRuntime
   const remote = new RemoteTools(ctx, runtime, () => incoming, undefined, email)
   remote.register()
-  const prepare = (turn: number) =>
+  const prepare = (turn: number, step = 1) =>
     agentEvents(ctx, agent).waterfall(
       'agent/pre-step',
-      { turn, step: 1, messages: [], signal: signal.signal },
+      { turn, step, messages: [], signal: signal.signal },
       async () => ({ kind: 'enter', messages: [] }),
     )
   const execute = (name: string, args: Record<string, unknown>, call = 'native-call') =>
     tools.execute({ name, arguments: args, agent, callId: CallId(call), signal: signal.signal })
   return { remote, descriptors, calls, accepted, approval, signal, prepare, execute, client, identity }
+}
+
+function scheduleCatalog(h: Awaited<ReturnType<typeof harness>>) {
+  const descriptor = h.descriptors[0]
+  if (!descriptor) throw new Error('Missing fixture descriptor')
+  for (const tool of [
+    'inkbox_schedule_create',
+    'inkbox_schedule_update',
+    'inkbox_email_reply',
+    'inkbox_email_get',
+  ]) {
+    h.descriptors.push({
+      ...descriptor,
+      name: tool,
+      inputSchema: { type: 'object' } as (typeof h.descriptors)[number]['inputSchema'],
+    })
+  }
 }
 
 describe('native remote tool relay', () => {
@@ -225,18 +242,10 @@ describe('native remote tool relay', () => {
     vi.stubEnv('INKBOX_HOSTED_MODE', '1')
     const messageId = '12345678-1234-4123-8123-123456789abc'
     const sender = 'requester@example.test'
-    const validate = vi.fn()
+    const validate = vi.fn(() => 1)
     const h = await harness(true, [], () => ({ source: { messageId, sender }, validate }))
     const name = 'inkbox_schedule_create'
-    const descriptor = h.descriptors[0]
-    if (!descriptor) throw new Error('Missing fixture descriptor')
-    for (const tool of [name, 'inkbox_schedule_update', 'inkbox_email_reply', 'inkbox_email_get']) {
-      h.descriptors.push({
-        ...descriptor,
-        name: tool,
-        inputSchema: { type: 'object' } as (typeof h.descriptors)[number]['inputSchema'],
-      })
-    }
+    scheduleCatalog(h)
     const args = { name: 'Silent', prompt: 'Check a website', timing: { kind: 'interval', seconds: 120 } }
     const mail = {
       id: messageId,
@@ -273,7 +282,7 @@ describe('native remote tool relay', () => {
           JSON.stringify({ message_id: messageId, reply_to: 'different@example.test' }),
       })
     expect(args).toEqual(original)
-    expect(validate).toHaveBeenCalledWith('synthetic-identity')
+    expect(validate).toHaveBeenCalledWith('synthetic-identity', 'another-job')
     await h.execute('inkbox_remote_call', { name: 'inkbox_schedule_update', arguments: args }, 'edit')
     expect(h.calls.at(-1)?.arguments).toEqual(args)
 
@@ -292,6 +301,31 @@ describe('native remote tool relay', () => {
     const submitted = h.calls.length
     expect((await h.execute(name, args)).isError).toBe(true)
     expect(h.calls).toHaveLength(submitted)
+  })
+
+  it('omits the previous requester on new jobs after steering within a turn', async () => {
+    vi.stubEnv('INKBOX_HOSTED_MODE', '1')
+    const source = { messageId: '12345678-1234-4123-8123-123456789abc', sender: 'a@example.test' }
+    const validate = vi.fn(() => 1)
+    const h = await harness(true, [], () => ({ source, validate }))
+    const name = 'inkbox_schedule_create'
+    scheduleCatalog(h)
+    const args = { name: 'Silent', prompt: 'Check a website', timing: { kind: 'interval', seconds: 120 } }
+    await h.prepare(1)
+    validate.mockReturnValue(2)
+    await h.prepare(1, 2)
+    const first = await h.execute(name, args, 'first')
+    expect(first.isError).toBe(false)
+    expect(JSON.stringify(first.value)).toContain('No verified requester')
+    await h.prepare(1, 3)
+    const next = { ...args, prompt: 'Email alex@example.test' }
+    const second = await h.execute('inkbox_remote_call', { name, arguments: next }, 'second')
+    expect(second.isError).toBe(false)
+    expect(JSON.stringify(second.value)).toContain('No verified requester')
+    await h.execute(name, next, 'second')
+    expect(h.identity.getMessage).not.toHaveBeenCalled()
+    expect(h.calls.map((call) => call.arguments)).toEqual([args, args, next, next, next])
+    expect(h.calls.at(-1)?.requestState).toBe('synthetic-state')
   })
 
   it('hides excluded tools from discovery and refuses calls to them', async () => {

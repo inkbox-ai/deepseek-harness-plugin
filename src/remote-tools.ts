@@ -19,7 +19,11 @@ type Turn = {
   catalog: Descriptor[]
   held?: boolean
   signal: AbortSignal
-  email?: { identity: AgentIdentity; prepare: ReturnType<typeof scheduleRequester>; validate(): void }
+  email?: {
+    identity: AgentIdentity
+    prepare: ReturnType<typeof scheduleRequester>
+    validate(callId: string): number
+  }
 }
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const names: Record<string, string> = {
@@ -54,7 +58,7 @@ export class RemoteTools {
     private readonly source: (agent: Agent) => RoutedEvent | undefined = () => undefined,
     private readonly scheduleEmail?: (
       agent: Agent,
-    ) => { source: EmailSource; validate(id: string): void } | undefined,
+    ) => { source: EmailSource; validate(id: string, callId: string): number } | undefined,
   ) {}
 
   register(): void {
@@ -237,7 +241,7 @@ export class RemoteTools {
         turn.email = {
           identity,
           prepare: scheduleRequester(email.source),
-          validate: () => email.validate(identity.id),
+          validate: (callId) => email.validate(identity.id, callId),
         }
     } catch {
       // Existing local capabilities remain available; remote aliases fail closed.
@@ -263,17 +267,19 @@ export class RemoteTools {
     if (this.runtime.config.remoteToolsExclude.includes(name))
       throw new Error(`Inkbox tool ${name} is not available`)
     const agent = exec.agent
+    const callId = exec.callId
     const email = name === 'inkbox_schedule_create' && turn.email
     let missing = false
     if (email) {
-      email.validate()
-      const prepared = await email.prepare(args, email.identity, turn.catalog)
+      const count = email.validate(callId)
+      const prepare = count === 1 ? email.prepare : scheduleRequester({})
+      const prepared = await prepare(args, email.identity, turn.catalog)
       args = prepared.args
       missing = prepared.missing
     }
     const validate = async () => {
       if (this.current(exec) !== turn) throw new Error('The native turn was replaced')
-      if (email) email.validate()
+      if (email) email.validate(callId)
       await options.beforeExecute?.()
     }
     if (email) await validate()
