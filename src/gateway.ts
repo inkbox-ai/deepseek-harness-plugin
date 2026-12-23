@@ -1119,7 +1119,7 @@ export class Gateway {
     const route = this.agents.routeForAgent(agent)
     if (!route) return
     const active = this.queues.get(route)?.active
-    if (!active?.events.some((event) => event.channel === 'email')) return
+    if (!active) return
     const first = active.events[0]
     const identity = this.identity
     // A steer adds a step to this same native turn. Pin the event count per
@@ -1127,11 +1127,17 @@ export class Gateway {
     const counts = new Map<string, number>()
     return {
       source:
-        active.events.length === 1 && first && !first.group
+        active.events.length === 1 && first?.channel === 'email' && !first.group
           ? { messageId: first.messageId, sender: first.sender }
           : {},
       validate: (id: string, callId: string) => {
         const count = counts.get(callId) ?? active.events.length
+        // A text turn can acquire an email later. Remember earlier calls
+        // without adding email handling to a text-only schedule.
+        if (!active.events.some((event) => event.channel === 'email')) {
+          counts.set(callId, count)
+          return
+        }
         if (
           !identity ||
           identity.id !== id ||

@@ -22,7 +22,7 @@ type Turn = {
   email?: {
     identity: AgentIdentity
     prepare: ReturnType<typeof scheduleRequester>
-    validate(callId: string): number
+    validate(callId: string): number | undefined
   }
 }
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -58,7 +58,7 @@ export class RemoteTools {
     private readonly source: (agent: Agent) => RoutedEvent | undefined = () => undefined,
     private readonly scheduleEmail?: (
       agent: Agent,
-    ) => { source: EmailSource; validate(id: string, callId: string): number } | undefined,
+    ) => { source: EmailSource; validate(id: string, callId: string): number | undefined } | undefined,
   ) {}
 
   register(): void {
@@ -268,10 +268,10 @@ export class RemoteTools {
       throw new Error(`Inkbox tool ${name} is not available`)
     const agent = exec.agent
     const callId = exec.callId
-    const email = name === 'inkbox_schedule_create' && turn.email
+    const email = name === 'inkbox_schedule_create' ? turn.email : undefined
+    const count = email?.validate(callId)
     let missing = false
-    if (email) {
-      const count = email.validate(callId)
+    if (email && count !== undefined) {
       const prepare = count === 1 ? email.prepare : scheduleRequester({})
       const prepared = await prepare(args, email.identity, turn.catalog)
       args = prepared.args
@@ -279,10 +279,10 @@ export class RemoteTools {
     }
     const validate = async () => {
       if (this.current(exec) !== turn) throw new Error('The native turn was replaced')
-      if (email) email.validate(callId)
+      email?.validate(callId)
       await options.beforeExecute?.()
     }
-    if (email) await validate()
+    if (count !== undefined) await validate()
     if (!this.incoming(agent) && !this.runtime.config.autoApproveInkboxTools) {
       const result = await this.ctx.approval.request({
         agent,
@@ -300,7 +300,7 @@ export class RemoteTools {
       beforeExecute: validate,
       signal: exec.signal,
     })
-    return (email ? scheduleResult(result, missing) : result) as JsonValue
+    return (count !== undefined ? scheduleResult(result, missing) : result) as JsonValue
   }
 
   async compatibility(

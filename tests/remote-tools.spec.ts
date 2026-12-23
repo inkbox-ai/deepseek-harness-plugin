@@ -303,6 +303,25 @@ describe('native remote tool relay', () => {
     expect(h.calls).toHaveLength(submitted)
   })
 
+  it('warns only after email joins an SMS turn and never infers a recipient', async () => {
+    vi.stubEnv('INKBOX_HOSTED_MODE', '1')
+    const validate = vi.fn<() => number | undefined>(() => undefined)
+    const h = await harness(true, [], () => ({ source: {}, validate }))
+    scheduleCatalog(h)
+    const name = 'inkbox_schedule_create'
+    const args = { name: 'Silent', prompt: 'Check a website', timing: { kind: 'interval', seconds: 120 } }
+    await h.prepare(1)
+    expect((await h.execute(name, args, 'sms')).value).toEqual(h.accepted)
+    validate.mockReturnValue(2)
+    await h.prepare(1, 2)
+    const next = { ...args, prompt: 'Email the original requester' }
+    const result = await h.execute(name, next, 'mail')
+    expect(result.isError).toBe(false)
+    expect(JSON.stringify(result.value)).toContain('No verified requester')
+    expect(h.identity.getMessage).not.toHaveBeenCalled()
+    expect(h.calls.map((call) => call.arguments)).toEqual([args, args, next, next])
+  })
+
   it('omits the previous requester on new jobs after steering within a turn', async () => {
     vi.stubEnv('INKBOX_HOSTED_MODE', '1')
     const source = { messageId: '12345678-1234-4123-8123-123456789abc', sender: 'a@example.test' }
