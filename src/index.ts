@@ -45,6 +45,7 @@ export async function apply(ctx: Context, config: PluginConfig): Promise<() => P
     runtime,
     (agent) => gateway.ownsAgent(agent),
     (agent) => gateway.replySource(agent),
+    (agent) => gateway.scheduleEmail(agent),
   )
   runtime.remoteTools = remote
   remote.register()

@@ -1114,6 +1114,35 @@ export class Gateway {
     return route ? this.queues.get(route)?.active?.events.at(-1) : undefined
   }
 
+  /** A batched or steered prompt cannot identify a unique requester. */
+  scheduleEmail(agent: Agent) {
+    const route = this.agents.routeForAgent(agent)
+    if (!route) return
+    const active = this.queues.get(route)?.active
+    if (!active?.events.some((event) => event.channel === 'email')) return
+    const count = active.events.length
+    const first = active.events[0]
+    const identity = this.identity
+    return {
+      source:
+        count === 1 && first && !first.group ? { messageId: first.messageId, sender: first.sender } : {},
+      validate: (id: string) => {
+        if (
+          !identity ||
+          identity.id !== id ||
+          this.identity !== identity ||
+          this.closing ||
+          active.abort.signal.aborted ||
+          active.phase !== 'generating' ||
+          active.events.length !== count ||
+          this.agents.routeForAgent(agent) !== route ||
+          this.queues.get(route)?.active !== active
+        )
+          throw new Error('The original email turn was retired')
+      },
+    }
+  }
+
   ownsAgent(agent: Agent): boolean {
     return this.agents.routeForAgent(agent) !== undefined
   }

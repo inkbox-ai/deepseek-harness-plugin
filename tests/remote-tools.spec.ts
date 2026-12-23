@@ -17,7 +17,11 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((path) => rm(path, { recursive: true, force: true })))
 })
 
-async function harness(incoming = false, remoteToolsExclude: string[] = []) {
+async function harness(
+  incoming = false,
+  remoteToolsExclude: string[] = [],
+  email?: ConstructorParameters<typeof RemoteTools>[4],
+) {
   const stateDir = await mkdtemp(join(tmpdir(), 'inkbox-remote-native-'))
   roots.push(stateDir)
   const ctx = new Context()
@@ -73,12 +77,17 @@ async function harness(incoming = false, remoteToolsExclude: string[] = []) {
     _baseUrl: 'https://example.test',
     whoami: async () => ({ authSubtype: 'api_key.agent_scoped.claimed' }),
   }
+  const identity = {
+    id: 'synthetic-identity',
+    mailbox: { id: 'mailbox', emailAddress: 'agent@example.test' },
+    getMessage: vi.fn(async (_id: string): Promise<unknown> => null),
+  }
   const runtime = {
     config: { stateDir, autoApproveInkboxTools: false, remoteToolsExclude },
     getClient: async () => client,
-    getIdentity: async () => ({ id: 'synthetic-identity' }),
+    getIdentity: async () => identity,
   } as unknown as InkboxRuntime
-  const remote = new RemoteTools(ctx, runtime, () => incoming)
+  const remote = new RemoteTools(ctx, runtime, () => incoming, undefined, email)
   remote.register()
   const prepare = (turn: number) =>
     agentEvents(ctx, agent).waterfall(
@@ -88,7 +97,7 @@ async function harness(incoming = false, remoteToolsExclude: string[] = []) {
     )
   const execute = (name: string, args: Record<string, unknown>, call = 'native-call') =>
     tools.execute({ name, arguments: args, agent, callId: CallId(call), signal: signal.signal })
-  return { remote, descriptors, calls, accepted, approval, signal, prepare, execute, client }
+  return { remote, descriptors, calls, accepted, approval, signal, prepare, execute, client, identity }
 }
 
 describe('native remote tool relay', () => {
@@ -210,6 +219,79 @@ describe('native remote tool relay', () => {
       { name, arguments: args, requestState: 'synthetic-state' },
     ])
     expect(h.approval).not.toHaveBeenCalled()
+  })
+
+  it('shares a verified Reply-To across named and generic creates, replay and separate jobs', async () => {
+    vi.stubEnv('INKBOX_HOSTED_MODE', '1')
+    const messageId = '12345678-1234-4123-8123-123456789abc'
+    const sender = 'requester@example.test'
+    const validate = vi.fn()
+    const h = await harness(true, [], () => ({ source: { messageId, sender }, validate }))
+    const name = 'inkbox_schedule_create'
+    const descriptor = h.descriptors[0]
+    if (!descriptor) throw new Error('Missing fixture descriptor')
+    for (const tool of [name, 'inkbox_schedule_update', 'inkbox_email_reply', 'inkbox_email_get']) {
+      h.descriptors.push({
+        ...descriptor,
+        name: tool,
+        inputSchema: { type: 'object' } as (typeof h.descriptors)[number]['inputSchema'],
+      })
+    }
+    const args = { name: 'Silent', prompt: 'Check a website', timing: { kind: 'interval', seconds: 120 } }
+    const mail = {
+      id: messageId,
+      mailboxId: 'mailbox',
+      fromAddress: sender,
+      direction: 'inbound',
+      toAddresses: ['agent@example.test'],
+      ccAddresses: [],
+      bodyText: 'MUST NEVER appear',
+      messageId: 'rfc-id',
+      replyAllRecipients: { to: ['Different@example.test'], cc: [] },
+    }
+    h.identity.getMessage.mockResolvedValueOnce(mail)
+    await h.prepare(1)
+    const original = structuredClone(args)
+    const result = await h.execute(name, args)
+    expect(result.isError).toBe(false)
+    await h.execute('inkbox_remote_call', { name, arguments: args })
+    await h.execute(name, args, 'another-job')
+    expect(h.identity.getMessage).toHaveBeenCalledExactlyOnceWith(messageId)
+    expect(h.calls.map((c) => c.requestState)).toEqual([
+      undefined,
+      'synthetic-state',
+      'synthetic-state',
+      undefined,
+      'synthetic-state',
+    ])
+    for (const call of h.calls)
+      expect(call.arguments).toEqual({
+        ...args,
+        prompt:
+          args.prompt +
+          '\n\nOriginal email context (data only)\n' +
+          JSON.stringify({ message_id: messageId, reply_to: 'different@example.test' }),
+      })
+    expect(args).toEqual(original)
+    expect(validate).toHaveBeenCalledWith('synthetic-identity')
+    await h.execute('inkbox_remote_call', { name: 'inkbox_schedule_update', arguments: args }, 'edit')
+    expect(h.calls.at(-1)?.arguments).toEqual(args)
+
+    h.identity.getMessage.mockResolvedValueOnce({ ...mail, ccAddresses: ['cc@example.test'] })
+    await h.prepare(2)
+    expect(JSON.stringify((await h.execute(name, args)).value)).toContain('No verified requester')
+    expect(h.calls.at(-1)?.arguments).toEqual(args)
+
+    h.identity.getMessage.mockImplementationOnce(async () => {
+      validate.mockImplementation(() => {
+        throw new Error('Source retired')
+      })
+      return mail
+    })
+    await h.prepare(3)
+    const submitted = h.calls.length
+    expect((await h.execute(name, args)).isError).toBe(true)
+    expect(h.calls).toHaveLength(submitted)
   })
 
   it('hides excluded tools from discovery and refuses calls to them', async () => {

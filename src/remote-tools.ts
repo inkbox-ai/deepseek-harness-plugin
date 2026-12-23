@@ -4,14 +4,23 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { JsonValue } from '@deepseek-ai/dsh-session'
 import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import type { AgentIdentity } from '@inkbox/sdk'
 import { type RemoteCallOptions, RemoteMcp, type RemoteToolResult } from '@inkbox/sdk/remote-mcp'
 import { hostedScheduleEnabled } from './config.js'
 import type { RoutedEvent } from './routing.js'
 import type { InkboxRuntime } from './runtime.js'
+import { type EmailSource, scheduleRequester, scheduleResult } from './schedule-requester.js'
 import { terminalReply } from './terminal-reply.js'
 
 type Descriptor = { name: string; [key: string]: unknown }
-type Turn = { number: number; remote?: RemoteMcp; catalog: Descriptor[]; held?: boolean; signal: AbortSignal }
+type Turn = {
+  number: number
+  remote?: RemoteMcp
+  catalog: Descriptor[]
+  held?: boolean
+  signal: AbortSignal
+  email?: { identity: AgentIdentity; prepare: ReturnType<typeof scheduleRequester>; validate(): void }
+}
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const names: Record<string, string> = {
   inkbox_lookup_contact: 'inkbox_contacts_list',
@@ -43,6 +52,9 @@ export class RemoteTools {
     private readonly runtime: InkboxRuntime,
     private readonly incoming: (agent: Agent) => boolean = () => false,
     private readonly source: (agent: Agent) => RoutedEvent | undefined = () => undefined,
+    private readonly scheduleEmail?: (
+      agent: Agent,
+    ) => { source: EmailSource; validate(id: string): void } | undefined,
   ) {}
 
   register(): void {
@@ -117,7 +129,8 @@ export class RemoteTools {
       this.ctx.tools.register(
         defineTool({
           name,
-          description: 'Schedule a reminder or prompt for this agent to run later, even if it goes to sleep.',
+          description:
+            'Schedule a reminder or prompt for this agent to run later, even if it goes to sleep. From direct email, write “email the original requester” for “email me”. Keep explicit third parties and silent tasks unchanged.',
           parameters: {
             name: { type: 'string', required: true, description: 'Short schedule name.' },
             prompt: {
@@ -198,6 +211,7 @@ export class RemoteTools {
     const turn: Turn = { number, catalog: [], signal }
     this.turns.set(agent, turn)
     try {
+      const email = hostedScheduleEnabled(this.runtime.config) && this.scheduleEmail?.(agent)
       const client = await this.runtime.getClient()
       const account = await client.whoami()
       if (
@@ -219,6 +233,12 @@ export class RemoteTools {
       if (signal.aborted || this.turns.get(agent) !== turn) return
       turn.remote = remote
       turn.catalog = catalog.filter((tool) => !this.runtime.config.remoteToolsExclude.includes(tool.name))
+      if (email)
+        turn.email = {
+          identity,
+          prepare: scheduleRequester(email.source),
+          validate: () => email.validate(identity.id),
+        }
     } catch {
       // Existing local capabilities remain available; remote aliases fail closed.
     }
@@ -243,6 +263,20 @@ export class RemoteTools {
     if (this.runtime.config.remoteToolsExclude.includes(name))
       throw new Error(`Inkbox tool ${name} is not available`)
     const agent = exec.agent
+    const email = name === 'inkbox_schedule_create' && turn.email
+    let missing = false
+    if (email) {
+      email.validate()
+      const prepared = await email.prepare(args, email.identity, turn.catalog)
+      args = prepared.args
+      missing = prepared.missing
+    }
+    const validate = async () => {
+      if (this.current(exec) !== turn) throw new Error('The native turn was replaced')
+      if (email) email.validate()
+      await options.beforeExecute?.()
+    }
+    if (email) await validate()
     if (!this.incoming(agent) && !this.runtime.config.autoApproveInkboxTools) {
       const result = await this.ctx.approval.request({
         agent,
@@ -253,17 +287,14 @@ export class RemoteTools {
       })
       if (result !== 'allowed-once') throw new Error('The remote tool was not approved')
     }
-    const validate = async () => {
-      if (this.current(exec) !== turn) throw new Error('The native turn was replaced')
-      await options.beforeExecute?.()
-    }
     await validate()
-    return (await turn.remote.call(name, args, {
+    const result = await turn.remote.call(name, args, {
       ...options,
       callIdentity: options.callIdentity ?? hash([agent.session.id, turn.number, exec.callId]),
       beforeExecute: validate,
       signal: exec.signal,
-    })) as JsonValue
+    })
+    return (email ? scheduleResult(result, missing) : result) as JsonValue
   }
 
   async compatibility(

@@ -633,6 +633,36 @@ describe('gateway lifecycle and delivery', () => {
     await gateway.close()
   })
 
+  it('binds a schedule to just one email and fences writes after steering', async () => {
+    const { gateway } = await harness()
+    const agent = {} as Agent
+    let release: (value: string) => void = () => {}
+    vi.spyOn(gateway.agents, 'routeForAgent').mockReturnValue('contact:contact-1')
+    const run = vi.spyOn(gateway.agents, 'run').mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          release = resolve
+        }),
+    )
+    vi.spyOn(gateway.agents, 'steer').mockResolvedValue()
+    try {
+      const payload = await email('first').json()
+      payload.data.message.id = '12345678-1234-4123-8123-123456789abc'
+      await gateway.dispatchVerified(payload, 'inkbox')
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+      const before = gateway.scheduleEmail(agent)
+      expect(before?.source).toMatchObject({ messageId: payload.data.message.id })
+      expect(() => before?.validate('identity-1')).not.toThrow()
+      expect(() => before?.validate('wrong')).toThrow(/retired/)
+      await gateway.handleRequest(email('second'))
+      expect(() => before?.validate('identity-1')).toThrow(/retired/)
+      expect(gateway.scheduleEmail(agent)?.source).toEqual({})
+    } finally {
+      release('[SILENT]')
+      await gateway.close()
+    }
+  })
+
   it('routes approval prompts and email answers through the same contact channel', async () => {
     const { gateway, identity } = await harness(30_000)
     const agent = {} as Agent
