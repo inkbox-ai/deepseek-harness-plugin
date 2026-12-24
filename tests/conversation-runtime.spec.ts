@@ -562,9 +562,12 @@ it.skipIf(!available).each([true, false])(
       vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
       expect((await host.gateway.dispatchVerified(event, 'inkbox')).status).toBe(202)
       for (const [index, delay] of [1000, 5000, 30_000, 60_000].entries()) {
-        await vi.waitFor(() =>
-          expect(host.gateway.state.snapshot().preparations[event.id]?.attempts).toBe(index + 1),
-        )
+        // The snapshot can change before the async write completes and the
+        // retry is armed. Advancing the clock then simulates a stalled write.
+        await vi.waitFor(() => {
+          expect(host.gateway.state.snapshot().preparations[event.id]?.attempts).toBe(index + 1)
+          expect(host.gateway.activity().active).toBe(0)
+        }, { timeout: 4000 })
         expect(host.gateway.eventState(event.id)).toBe('pending')
         await vi.advanceTimersByTimeAsync(delay)
       }
