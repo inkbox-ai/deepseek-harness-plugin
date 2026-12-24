@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.14 (unreleased)
+
+- Honor the original reply address when scheduling email reminders and keep silent tasks silent. Use the selected model for each hosted turn.
+
 ## 0.2.13 (unreleased)
 
 - Handle delivery feedback and iMessage reactions in isolated turns bound to the original conversation.
