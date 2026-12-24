@@ -564,10 +564,13 @@ it.skipIf(!available).each([true, false])(
       for (const [index, delay] of [1000, 5000, 30_000, 60_000].entries()) {
         // The snapshot can change before the async write completes and the
         // retry is armed. Advancing the clock then simulates a stalled write.
-        await vi.waitFor(() => {
-          expect(host.gateway.state.snapshot().preparations[event.id]?.attempts).toBe(index + 1)
-          expect(host.gateway.activity().active).toBe(0)
-        }, { timeout: 4000 })
+        await vi.waitFor(
+          () => {
+            expect(host.gateway.state.snapshot().preparations[event.id]?.attempts).toBe(index + 1)
+            expect(host.gateway.activity().active).toBe(0)
+          },
+          { timeout: 4000 },
+        )
         expect(host.gateway.eventState(event.id)).toBe('pending')
         await vi.advanceTimersByTimeAsync(delay)
       }
