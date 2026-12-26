@@ -56,12 +56,16 @@ export async function terminalReply(
     journal: string,
     submit: () => void,
   ) => Promise<RemoteToolResult>,
+  audience: string = 'all',
 ): Promise<RemoteToolResult> {
+  const senderOnly = audience === 'sender'
+  if (audience !== 'all' && (!senderOnly || event.channel !== 'email'))
+    throw new Error('Choose all or sender for email replies only')
   if (!replySource(event) || !text.trim() || text.length > 12000)
     throw new Error('A terminal reply needs an admitted message and bounded text')
   validate()
   const source = sourceHash(event)
-  const operation = `terminal:${source}:${hash(text).slice(0, 32)}`
+  const operation = `terminal:${source}:${hash(senderOnly ? ['sender', text] : text).slice(0, 32)}`
   const path = replyJournal(runtime, event)
   const journal = remote.terminalReplies({ journalPath: path })
   const prior = journal.lookup(source)
@@ -79,12 +83,17 @@ export async function terminalReply(
     const original = await identity.getMessage(event.messageId!)
     if (original.id !== event.messageId || original.direction !== 'inbound' || !original.replyAllRecipients)
       throw new Error('The original email reply destination is unavailable')
+    if (
+      senderOnly &&
+      (original.replyAllRecipients.to.length !== 1 || !original.replyAllRecipients.to[0]?.trim())
+    )
+      throw new Error('The original reply address is unavailable')
     to = original.replyAllRecipients.to
-    cc = original.replyAllRecipients.cc
+    cc = senderOnly ? [] : original.replyAllRecipients.cc
     name = 'inkbox_email_reply'
     args = {
       message_id: event.messageId,
-      reply_all: true,
+      reply_all: !senderOnly,
       approved_recipients: { to, cc, bcc: [] },
       body_text: text,
       idempotency_key: operation,

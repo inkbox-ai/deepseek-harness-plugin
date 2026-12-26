@@ -1429,7 +1429,7 @@ export class Gateway {
         error = new ModelTurnError(
           'Conversation unavailable',
           'model_unavailable',
-          'I could not process this message. Please try again with a shorter message.',
+          'I could not finish this request. Some actions may already have completed. Check before you try again.',
         )
       if (error instanceof ModelTurnError) {
         const { code } = error

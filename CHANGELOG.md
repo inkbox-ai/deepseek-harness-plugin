@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.14 (unreleased)
+
+- Choose sender-only delivery for final email replies with `inkbox_reply_current`. The default remains reply-all.
+- Keep long tool turns working through context reduction and report local capacity errors.
+
 ## 0.2.13 (unreleased)
 
 - Handle delivery feedback and iMessage reactions in isolated turns bound to the original conversation.

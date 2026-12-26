@@ -49,3 +49,10 @@ all of its uncertain operations are conclusively finished; deleting a live journ
 Local tests use the actual native tool runtime and synthetic HTTP responses. They cover full schema
 preservation, native call identity, approval, catalog refresh, cancellation and uncertain final replies.
 They do not establish live model or account availability.
+
+### Choosing an email audience
+
+For a final email answer, use `inkbox_reply_current` with
+`{"text":"Thanks","audience":"sender"}` to use only the sender's reply address (including Reply-To).
+Omitting `audience` or choosing `"all"` keeps reply-all. Reuse the same text
+and audience on retry. Do not follow a final send with a separate confirmation.
