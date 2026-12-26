@@ -6,6 +6,8 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import DefaultModel from '@deepseek-ai/dsh-agent-default-model'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import Compact from '@deepseek-ai/dsh-compaction-basic'
+import Prune from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import LlmRuntime, {
   CallId,
   createUserMessage,
@@ -21,7 +23,8 @@ import {
 import SessionStore from '@deepseek-ai/dsh-session'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime from '@deepseek-ai/dsh-tools'
+import Meter from '@deepseek-ai/dsh-token-meter'
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools'
 import { afterEach, expect, it, vi } from 'vitest'
 import { resolveConfig } from '../src/config.js'
 import { Gateway } from '../src/gateway.js'
@@ -486,7 +489,7 @@ it.skipIf(!available)('answers a pending prompt without inheriting ordinary hist
     expect(adapter.requests[1]?.sessionId).not.toBe(adapter.requests[0]?.sessionId)
     expect(JSON.stringify(adapter.requests[1]?.messages)).not.toContain('ordinary')
     expect(host.ctx.sessions.list()).toHaveLength(2)
-    const last = delivery('c', 'three', 'oversize'.repeat(12000))
+    const last = delivery('c', 'three', 'oversize'.repeat(40000))
     await host.gateway.dispatchVerified(last, 'inkbox')
     await vi.waitFor(() =>
       expect(host.gateway.eventState(last.id)).toEqual({ state: 'failed', code: 'model_unavailable' }),
@@ -681,6 +684,75 @@ it.skipIf(!available)('moves pending work to the refreshed lane and rechecks it 
     expect(JSON.stringify(adapter.requests[1]?.messages)).not.toContain('removed message')
     expect(JSON.stringify(adapter.requests[1]?.messages)).toContain('new question')
     expect(host.gateway.state.snapshot().preparations).toEqual({})
+  } finally {
+    await host.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.skipIf(!available)('handles a long message and a short follow-up after reopening', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+  vi.stubEnv('HOME', root)
+  vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+  const adapter = new Capture()
+  let host = await open(root, adapter)
+  try {
+    for (const event of [delivery('a', 'one', 'example '.repeat(9000)), delivery('b', 'two', 'hi')]) {
+      await host.gateway.dispatchVerified(event, 'inkbox')
+      await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'))
+      expect(host.sendIMessage).toHaveBeenCalledOnce()
+      await host.close()
+      host = await open(root, adapter)
+    }
+    expect(adapter.requests).toHaveLength(2)
+  } finally {
+    await host.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it.skipIf(!available).each(['prune', 'summary'])('keeps the turn through native %s', async (kind) => {
+  const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+  vi.stubEnv('HOME', root)
+  vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+  let calls = 0
+  class Steps extends Capture {
+    override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+      if (request.purpose || calls++ >= 3) {
+        yield* super.stream(request)
+        return
+      }
+      const id = CallId(`call-${calls}`)
+      const name = 'lookup'
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+      yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: '{}' }
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: '{}' } }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+    }
+  }
+  const adapter = new Steps()
+  const host = await open(root, adapter)
+  try {
+    await host.ctx.plugin(Meter)
+    if (kind === 'prune') await host.ctx.plugin(Prune)
+    await host.ctx.plugin(Compact, { thresholdRatio: 0.15, retainTokens: 0 })
+    host.ctx.tools.register(
+      defineTool({
+        name: 'lookup',
+        description: 'Return sample data',
+        parameters: {},
+        output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+        async execute() {
+          return 'sample '.repeat(4000)
+        },
+      }),
+    )
+    const event = delivery('a', 'one', 'look up three items')
+    await host.gateway.dispatchVerified(event, 'inkbox')
+    await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'))
+    expect(host.ctx.sessions.list()[0]?.events.map((e) => e.type)).toContain('compaction/' + kind)
+    expect(calls).toBe(4)
+    expect(host.sendIMessage).toHaveBeenCalledOnce()
   } finally {
     await host.close()
     await rm(root, { recursive: true, force: true })

@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
+  CONTEXT_WINDOW_EXCEEDED_CODE,
   createUserMessage,
   deepFreeze,
   type GenerateOptions,
   isAgentLoopRequest,
   type LlmAdapter,
+  LlmError,
   type Message,
   type StreamChunk,
   type UserMessage,
@@ -84,9 +86,42 @@ interface ActiveTurn {
   refresh: () => Promise<ConversationContext>
   replies: Record<string, string> | undefined
   generation: number
+  cursor: number
+  anchor: string
   signal?: AbortSignal
   projecting: boolean
   dispatched: boolean
+}
+
+// Only native reductions can move the input anchor during the same agent turn.
+function followCompaction(active: ActiveTurn) {
+  const { events, surface } = active.agent.session
+  if (active.generation === surface.replaceGeneration) return
+  let generation = active.generation
+  for (let i = active.cursor; i < events.length; i++) {
+    const event = events[i]!
+    if (!('surfaceOp' in event) || typeof event.surfaceOp !== 'object') continue
+    const marker = events[i - 1]
+    if (event.type === 'user/message' && String(marker?.type) === 'compaction/summary') {
+      if (
+        event.sourceEventSeqs?.some((seq) => {
+          const prior = events[seq]
+          return prior?.type === 'user/message' && prior.data.id === active.anchor
+        })
+      )
+        active.anchor = event.data.id
+    } else if (event.type !== 'tool/result' || String(marker?.type) !== 'compaction/prune') {
+      throw new Error('Conversation changed during submission')
+    }
+    generation++
+  }
+  if (generation !== surface.replaceGeneration) throw new Error('Conversation changed during submission')
+  active.generation = generation
+  active.cursor = events.length
+}
+
+function overflow() {
+  return new LlmError('Conversation exceeds the available model context', CONTEXT_WINDOW_EXCEEDED_CODE)
 }
 
 export interface ConversationInput {
@@ -142,19 +177,24 @@ export class NativeConversationRuntime implements ConversationRuntime {
     send: (options: GenerateOptions) => AsyncIterable<StreamChunk>,
   ): AsyncIterable<StreamChunk> {
     active.projecting = true
-    const index = request.messages.findIndex((message) => message.id === active.input.id)
-    if (
-      !isAgentLoopRequest(request) ||
-      !active.signal ||
-      request.signal !== active.signal ||
-      index < 0 ||
-      active.agent.session.surface.replaceGeneration !== active.generation
-    )
+    active.dispatched = false
+    if (!isAgentLoopRequest(request) || !active.signal || request.signal !== active.signal)
       throw new Error('Conversation changed during submission')
+    followCompaction(active)
+    const index = request.messages.findIndex((message) => message.id === active.anchor)
+    if (index < 0) throw new Error('Conversation changed during submission')
     if (!window || !request.maxTokens) throw new Error('Conversation model capacity unavailable')
-    const remaining = window - request.maxTokens - Buffer.byteLength(JSON.stringify(request))
+    const meter = this.ctx.get('tokenMeter') as
+      | {
+          measure(session: Agent['session']): { totalTokens: number }
+        }
+      | undefined
+    // Match the native text estimate when the optional meter isn't installed.
+    const tokens =
+      meter?.measure(active.agent.session).totalTokens ?? Math.ceil(JSON.stringify(request).length / 4)
+    const remaining = window - request.maxTokens - tokens
     const messages = request.messages.slice()
-    if (remaining < 0) throw new Error('Conversation exceeds the available model context')
+    if (remaining < 0) throw overflow()
     // Refresh even when the previous request had no background. A failed
     // lookup must never reuse a projection from an earlier step.
     const context = await active.refresh().catch(() => undefined)
@@ -166,7 +206,7 @@ export class NativeConversationRuntime implements ConversationRuntime {
       active.agent.session.surface.replaceGeneration !== active.generation
     )
       throw new Error('Conversation changed during submission')
-    if (context) {
+    if (context && active.anchor === active.input.id) {
       const known = knownIds(messages.slice(0, index), context.history, active.replies)
       // Refit against the assembled prompt and tools, including the JSON string escaping.
       let budget = 8000
@@ -181,7 +221,7 @@ export class NativeConversationRuntime implements ConversationRuntime {
           messages.splice(index, 0, recall)
           break
         }
-        if (!budget) throw new Error('Conversation exceeds the available model context')
+        if (!budget) break
         budget = Math.floor(Math.min(budget, remaining) / 2)
       }
     }
@@ -192,11 +232,17 @@ export class NativeConversationRuntime implements ConversationRuntime {
         if (chunk.type !== 'finish') yield chunk
         else {
           // A transport error or an opaque replay envelope can contain the request.
+          if (chunk.reason.kind === 'error' && chunk.reason.failure.code === CONTEXT_WINDOW_EXCEEDED_CODE)
+            throw overflow()
           if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') throw new Error()
           yield { type: 'finish', reason: chunk.reason }
         }
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof LlmError && error.code === CONTEXT_WINDOW_EXCEEDED_CODE) {
+        active.dispatched = false
+        throw overflow()
+      }
       throw new Error('Conversation request failed')
     }
   }
@@ -250,6 +296,8 @@ export class NativeConversationRuntime implements ConversationRuntime {
             refresh,
             replies: state.routes[route]?.replies,
             generation,
+            cursor: session.events.length,
+            anchor: input.id,
             projecting: false,
             dispatched: false,
           }

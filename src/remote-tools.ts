@@ -155,8 +155,13 @@ export class RemoteTools {
         defineTool({
           name: 'inkbox_reply_current',
           description:
-            'Send the final text reply to the original incoming email or direct SMS. The destination is fixed by the admitted message. Use ordinary tools for progress or unrelated messages.',
+            'Send the final text reply to the original incoming email or direct SMS. Email defaults to reply-all including CC. For a sender-only answer use audience=sender. Do not send a separate confirmation. Use ordinary tools for progress or unrelated messages.',
           parameters: {
+            audience: {
+              type: 'string',
+              enum: ['all', 'sender'],
+              description: 'Email audience. Defaults to all.',
+            },
             text: {
               type: 'string',
               required: true,
@@ -186,6 +191,7 @@ export class RemoteTools {
                   beforeSubmit: submit,
                   beforeExecute: validate,
                 }) as Promise<RemoteToolResult>,
+              args.audience,
             )) as JsonValue
           },
         }),

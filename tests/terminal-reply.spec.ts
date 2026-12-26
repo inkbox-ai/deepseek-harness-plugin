@@ -176,3 +176,38 @@ it('submits terminal SMS through the real SDK schema and durable continuation', 
   expect(calls[0]?.arguments).toEqual({ to: ['+15550000001'], text: 'Done' })
   expect(calls[1]?.requestState).toBe('prepared')
 })
+
+it.each(['sender', undefined])('delivers one final email with audience %s', async (audience) => {
+  const { remote, runtime, event } = await setup()
+  Object.assign(event, { channel: 'email', messageId: 'parent' })
+  const author = 'author@example.test'
+  const copies = ['copy@example.test']
+  Object.assign(runtime, {
+    getIdentity: async () => ({
+      id: 'synthetic',
+      getMessage: async () => ({
+        id: 'parent',
+        direction: 'inbound',
+        fromAddress: author,
+        replyAllRecipients: { to: [author], cc: copies },
+      }),
+    }),
+  })
+  const cc = audience === 'sender' ? [] : copies
+  const execute = vi.fn(
+    async (_name: string, args: Record<string, unknown>, _key: string, _path: string, submit: () => void) => {
+      await submit()
+      expect(args).toMatchObject({
+        message_id: 'parent',
+        reply_all: !audience,
+        approved_recipients: { to: [author], cc, bcc: [] },
+      })
+      return {
+        content: [],
+        structuredContent: { id: 'sent', direction: 'outbound', to_addresses: [author], cc_addresses: cc },
+      }
+    },
+  )
+  for (let i = 0; i < 2; i++) await terminalReply(remote, runtime, event, 'Done', () => {}, execute, audience)
+  expect(execute).toHaveBeenCalledOnce()
+})
