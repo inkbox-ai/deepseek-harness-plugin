@@ -711,50 +711,101 @@ it.skipIf(!available)('handles a long message and a short follow-up after reopen
   }
 })
 
-it.skipIf(!available).each(['prune', 'summary'])('keeps the turn through native %s', async (kind) => {
-  const root = await mkdtemp(join(tmpdir(), 'conversation-'))
-  vi.stubEnv('HOME', root)
-  vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
-  let calls = 0
-  class Steps extends Capture {
-    override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
-      if (request.purpose || calls++ >= 3) {
-        yield* super.stream(request)
+it.skipIf(!available).each(['prune', 'summary', 'overflow', 'unrelated replacement'])(
+  'checks turn ownership after %s',
+  async (kind) => {
+    const root = await mkdtemp(join(tmpdir(), 'conversation-'))
+    vi.stubEnv('HOME', root)
+    vi.stubEnv('INKBOX_HOSTED_ACTIVATION_ID', activation)
+    let calls = 0
+    const execute = vi.fn(async () => 'sample '.repeat(4000))
+    class Steps extends Capture {
+      override async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
+        if (request.purpose || calls++ >= 3) {
+          yield* super.stream(request)
+          return
+        }
+        if (kind === 'overflow' && calls === 2) {
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: 'CONTEXT_WINDOW_EXCEEDED',
+                message: 'sensitive request text',
+              },
+            },
+          }
+          return
+        }
+        const id = CallId(`call-${calls}`)
+        const name = 'lookup'
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' }
+        yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: '{}' }
+        yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: '{}' } }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      }
+    }
+    const adapter = new Steps()
+    const host = await open(root, adapter)
+    try {
+      await host.ctx.plugin(Meter)
+      if (kind !== 'summary') await host.ctx.plugin(Prune)
+      await host.ctx.plugin(Compact, { thresholdRatio: kind === 'overflow' ? 0.8 : 0.15, retainTokens: 0 })
+      host.ctx.tools.register(
+        defineTool({
+          name: 'lookup',
+          description: 'Return sample data',
+          parameters: {},
+          output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+          execute,
+        }),
+      )
+      if (kind === 'unrelated replacement') {
+        host.ctx.on('agent/pre-step', async (_, next) => {
+          if (calls === 1) {
+            const session = host.ctx.sessions.list()[0]
+            const start = session?.surface.nodes[0]
+            if (!session || start === undefined) throw new Error('Missing input')
+            session.append(
+              'user/message',
+              createUserMessage({
+                source: { kind: 'plugin', plugin: 'other' },
+                content: [{ type: 'text', text: 'new request' }],
+              }),
+              { surfaceOp: { op: 'replace', start, end: start }, sourceEventSeqs: [start] },
+            )
+          }
+          return next()
+        })
+      }
+      const event = delivery('a', 'one', 'look up three items')
+      await host.gateway.dispatchVerified(event, 'inkbox')
+      if (kind === 'unrelated replacement') {
+        await vi.waitFor(() =>
+          expect(host.gateway.eventState(event.id)).toEqual({ state: 'failed', code: 'model_unavailable' }),
+        )
+        expect(calls).toBe(1)
+        expect(execute).toHaveBeenCalledOnce()
+        expect(host.sendIMessage).toHaveBeenCalledOnce()
+        expect(host.sendIMessage).toHaveBeenCalledWith({
+          conversationId: 'thread',
+          text: expect.stringContaining('Some actions may already have completed'),
+        })
         return
       }
-      const id = CallId(`call-${calls}`)
-      const name = 'lookup'
-      yield { type: 'block-start', index: 0, blockType: 'tool-call' }
-      yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: '{}' }
-      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: '{}' } }
-      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'))
+      const events = host.ctx.sessions.list()[0]?.events
+      expect(events?.map((e) => e.type)).toContain(
+        kind === 'summary' ? 'compaction/summary' : 'compaction/prune',
+      )
+      expect(JSON.stringify(events)).not.toContain('sensitive request text')
+      expect(execute).toHaveBeenCalledTimes(kind === 'overflow' ? 2 : 3)
+      expect(calls).toBe(4)
+      expect(host.sendIMessage).toHaveBeenCalledOnce()
+    } finally {
+      await host.close()
+      await rm(root, { recursive: true, force: true })
     }
-  }
-  const adapter = new Steps()
-  const host = await open(root, adapter)
-  try {
-    await host.ctx.plugin(Meter)
-    if (kind === 'prune') await host.ctx.plugin(Prune)
-    await host.ctx.plugin(Compact, { thresholdRatio: 0.15, retainTokens: 0 })
-    host.ctx.tools.register(
-      defineTool({
-        name: 'lookup',
-        description: 'Return sample data',
-        parameters: {},
-        output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
-        async execute() {
-          return 'sample '.repeat(4000)
-        },
-      }),
-    )
-    const event = delivery('a', 'one', 'look up three items')
-    await host.gateway.dispatchVerified(event, 'inkbox')
-    await vi.waitFor(() => expect(host.gateway.eventState(event.id)).toBe('completed'))
-    expect(host.ctx.sessions.list()[0]?.events.map((e) => e.type)).toContain('compaction/' + kind)
-    expect(calls).toBe(4)
-    expect(host.sendIMessage).toHaveBeenCalledOnce()
-  } finally {
-    await host.close()
-    await rm(root, { recursive: true, force: true })
-  }
-})
+  },
+)
