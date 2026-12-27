@@ -3,6 +3,7 @@
 ## 0.2.14 (unreleased)
 
 - Choose sender-only delivery for final email replies with `inkbox_reply_current`. The default remains reply-all.
+- A direct reply to the current email counts as the final answer. Use a separate send for progress updates.
 - Keep long tool turns working through context reduction and report local capacity errors.
 
 ## 0.2.13 (unreleased)

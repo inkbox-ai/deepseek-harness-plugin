@@ -780,6 +780,7 @@ it.skipIf(!available).each(['prune', 'summary', 'overflow', 'unrelated replaceme
         })
       }
       const event = delivery('a', 'one', 'look up three items')
+      if (kind === 'summary') event.hosted_delivery.conversation.memories.push('refreshed detail')
       await host.gateway.dispatchVerified(event, 'inkbox')
       if (kind === 'unrelated replacement') {
         await vi.waitFor(() =>
@@ -800,6 +801,10 @@ it.skipIf(!available).each(['prune', 'summary', 'overflow', 'unrelated replaceme
         kind === 'summary' ? 'compaction/summary' : 'compaction/prune',
       )
       expect(JSON.stringify(events)).not.toContain('sensitive request text')
+      if (kind === 'summary') {
+        expect(JSON.stringify(adapter.requests.at(-1))).toContain('refreshed detail')
+        expect(JSON.stringify(events)).not.toContain('refreshed detail')
+      }
       expect(execute).toHaveBeenCalledTimes(kind === 'overflow' ? 2 : 3)
       expect(calls).toBe(4)
       expect(host.sendIMessage).toHaveBeenCalledOnce()

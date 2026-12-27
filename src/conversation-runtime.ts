@@ -206,7 +206,7 @@ export class NativeConversationRuntime implements ConversationRuntime {
       active.agent.session.surface.replaceGeneration !== active.generation
     )
       throw new Error('Conversation changed during submission')
-    if (context && active.anchor === active.input.id) {
+    if (context) {
       const known = knownIds(messages.slice(0, index), context.history, active.replies)
       // Refit against the assembled prompt and tools, including the JSON string escaping.
       let budget = 8000

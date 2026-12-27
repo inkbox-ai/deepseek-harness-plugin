@@ -15,7 +15,7 @@ export function replySource(event: RoutedEvent): boolean {
 export function replyJournal(runtime: InkboxRuntime, event: RoutedEvent): string {
   return join(runtime.config.stateDir, 'remote-replies', hash(event.routeKey))
 }
-const sourceHash = (event: RoutedEvent) => hash([event.channel, event.messageId ?? event.eventId])
+export const sourceHash = (event: RoutedEvent) => hash([event.channel, event.messageId ?? event.eventId])
 
 export async function replyState(
   runtime: InkboxRuntime,
@@ -143,4 +143,25 @@ export async function terminalReply(
     if (current?.state === 'pending' && !current.submitted) journal.reject(source, operation)
     throw error
   }
+}
+
+export async function directReply(
+  remote: RemoteMcp, source: string, path: string, args: Record<string, unknown>,
+  operation: string, validate: () => Promise<void>, signal?: AbortSignal,
+): Promise<RemoteToolResult> {
+  const journal = remote.terminalReplies({ journalPath: path });
+  const result = await remote.call("inkbox_email_reply", args, {
+    callIdentity: operation, ...(signal ? { signal } : {}), beforeExecute: validate,
+    beforeSubmit: async () => {
+      await validate();
+      journal.reserve(source, operation, hash(args));
+      journal.markSubmitted(source, operation);
+    },
+  });
+  const receipt = result.structuredContent;
+  if (!result.isError && receipt?.direction === "outbound" && !receipt.is_blocked &&
+      typeof receipt.id === "string" && receipt.id) {
+    journal.accept(source, operation, receipt.id);
+  }
+  return result;
 }
