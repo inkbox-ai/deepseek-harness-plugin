@@ -10,7 +10,7 @@ import { hostedScheduleEnabled } from './config.js'
 import type { RoutedEvent } from './routing.js'
 import type { InkboxRuntime } from './runtime.js'
 import { type EmailSource, scheduleRequester, scheduleResult } from './schedule-requester.js'
-import { terminalReply } from './terminal-reply.js'
+import { directReply, messageKey, replyJournal, sourceHash, terminalReply } from './terminal-reply.js'
 
 type Descriptor = { name: string; [key: string]: unknown }
 type Turn = {
@@ -172,8 +172,13 @@ export class RemoteTools {
         defineTool({
           name: 'inkbox_reply_current',
           description:
-            'Send the final text reply to the original incoming email or direct SMS. The destination is fixed by the admitted message. Use ordinary tools for progress or unrelated messages.',
+            'Send the final text reply to the original incoming email or direct SMS. Email defaults to reply-all including CC. For a sender-only answer use audience=sender. Do not send a separate confirmation. Use ordinary tools for progress or unrelated messages.',
           parameters: {
+            audience: {
+              type: 'string',
+              enum: ['all', 'sender'],
+              description: 'Email audience. Defaults to all.',
+            },
             text: {
               type: 'string',
               required: true,
@@ -203,6 +208,7 @@ export class RemoteTools {
                   beforeSubmit: submit,
                   beforeExecute: validate,
                 }) as Promise<RemoteToolResult>,
+              args.audience,
             )) as JsonValue
           },
         }),
@@ -294,6 +300,25 @@ export class RemoteTools {
       if (result !== 'allowed-once') throw new Error('The remote tool was not approved')
     }
     await validate()
+    const event = this.source(agent)
+    if (
+      !options.beforeSubmit &&
+      name === 'inkbox_email_reply' &&
+      event?.channel === 'email' &&
+      event.messageId &&
+      typeof args.message_id === 'string' &&
+      messageKey(args.message_id) === messageKey(event.messageId)
+    ) {
+      return (await directReply(
+        turn.remote,
+        sourceHash(event),
+        replyJournal(this.runtime, event),
+        args,
+        hash([agent.session.id, turn.number, exec.callId]),
+        validate,
+        exec.signal,
+      )) as JsonValue
+    }
     const result = await turn.remote.call(name, args, {
       ...options,
       callIdentity: options.callIdentity ?? hash([agent.session.id, turn.number, exec.callId]),
