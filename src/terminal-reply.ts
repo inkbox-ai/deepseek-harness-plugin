@@ -146,22 +146,34 @@ export async function terminalReply(
 }
 
 export async function directReply(
-  remote: RemoteMcp, source: string, path: string, args: Record<string, unknown>,
-  operation: string, validate: () => Promise<void>, signal?: AbortSignal,
+  remote: RemoteMcp,
+  source: string,
+  path: string,
+  args: Record<string, unknown>,
+  operation: string,
+  validate: () => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<RemoteToolResult> {
-  const journal = remote.terminalReplies({ journalPath: path });
-  const result = await remote.call("inkbox_email_reply", args, {
-    callIdentity: operation, ...(signal ? { signal } : {}), beforeExecute: validate,
+  const journal = remote.terminalReplies({ journalPath: path })
+  const result = await remote.call('inkbox_email_reply', args, {
+    callIdentity: operation,
+    ...(signal ? { signal } : {}),
+    beforeExecute: validate,
     beforeSubmit: async () => {
-      await validate();
-      journal.reserve(source, operation, hash(args));
-      journal.markSubmitted(source, operation);
+      await validate()
+      journal.reserve(source, operation, hash(args))
+      journal.markSubmitted(source, operation)
     },
-  });
-  const receipt = result.structuredContent;
-  if (!result.isError && receipt?.direction === "outbound" && !receipt.is_blocked &&
-      typeof receipt.id === "string" && receipt.id) {
-    journal.accept(source, operation, receipt.id);
+  })
+  const receipt = result.structuredContent
+  if (
+    !result.isError &&
+    receipt?.direction === 'outbound' &&
+    !receipt.is_blocked &&
+    typeof receipt.id === 'string' &&
+    receipt.id
+  ) {
+    journal.accept(source, operation, receipt.id)
   }
-  return result;
+  return result
 }
