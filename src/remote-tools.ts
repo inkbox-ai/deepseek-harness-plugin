@@ -8,7 +8,7 @@ import { type RemoteCallOptions, RemoteMcp, type RemoteToolResult } from '@inkbo
 import { hostedScheduleEnabled } from './config.js'
 import type { RoutedEvent } from './routing.js'
 import type { InkboxRuntime } from './runtime.js'
-import { directReply, replyJournal, sourceHash, terminalReply } from './terminal-reply.js'
+import { directReply, messageKey, replyJournal, sourceHash, terminalReply } from './terminal-reply.js'
 
 type Descriptor = { name: string; [key: string]: unknown }
 type Turn = { number: number; remote?: RemoteMcp; catalog: Descriptor[]; held?: boolean; signal: AbortSignal }
@@ -271,7 +271,7 @@ export class RemoteTools {
       event?.channel === 'email' &&
       event.messageId &&
       typeof args.message_id === 'string' &&
-      args.message_id.toLowerCase() === event.messageId.toLowerCase()
+      messageKey(args.message_id) === messageKey(event.messageId)
     ) {
       return (await directReply(
         turn.remote,

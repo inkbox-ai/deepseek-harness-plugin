@@ -5,6 +5,14 @@ import { toIMessagePlainText } from './imessage.js'
 import type { RoutedEvent } from './routing.js'
 import type { InkboxRuntime } from './runtime.js'
 
+export function messageKey(id: string) {
+  const value = id.toLowerCase()
+  const compact = value.replace(/^urn:uuid:/, '').replace(/^\{(.+)\}$/, '$1')
+  return /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(compact)
+    ? compact.replaceAll('-', '')
+    : value
+}
+
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export function replySource(event: RoutedEvent): boolean {
   return (
@@ -61,10 +69,18 @@ export async function terminalReply(
     throw new Error('A terminal reply needs an admitted message and bounded text')
   validate()
   const source = sourceHash(event)
-  const operation = `terminal:${source}:${hash(senderOnly ? ['sender', text] : text).slice(0, 32)}`
+  const base = `terminal:${source}:${hash(senderOnly ? ['sender', text] : text).slice(0, 32)}`
   const path = replyJournal(runtime, event)
   const journal = remote.terminalReplies({ journalPath: path })
   const prior = journal.lookup(source)
+  const intent = senderOnly ? `sender:${base}` : base
+  // Renew an expired continuation only after a definite rejection.
+  const operation =
+    prior?.state === 'rejected'
+      ? `${intent}:retry:${hash(prior.operationId).slice(0, 32)}`
+      : prior?.state === 'pending' && prior.operationId.startsWith(intent + ':retry:')
+        ? prior.operationId
+        : intent
   if (prior?.state === 'accepted')
     return {
       content: [{ type: 'text', text: 'An earlier reply was accepted. No new message was sent.' }],
@@ -150,6 +166,7 @@ function emailRejected(result: RemoteToolResult): boolean {
     !!code &&
     [
       'invalid_arguments',
+      'temporarily_unavailable',
       'mailbox_not_assigned',
       'mailbox_inactive',
       'forwarded_api_400',
@@ -205,7 +222,8 @@ export async function directReply(
   signal?: AbortSignal,
 ): Promise<RemoteToolResult> {
   const journal = remote.terminalReplies({ journalPath: path })
-  const result = await attempt(journal, source, operation, hash(args), 'inkbox_email_reply', (reserve) =>
+  const intent = args.reply_all === true ? operation : `sender:${hash(operation)}`
+  const result = await attempt(journal, source, intent, hash(args), 'inkbox_email_reply', (reserve) =>
     remote.call('inkbox_email_reply', args, {
       callIdentity: operation,
       ...(signal ? { signal } : {}),
@@ -224,7 +242,7 @@ export async function directReply(
     typeof receipt.id === 'string' &&
     receipt.id
   ) {
-    journal.accept(source, operation, receipt.id)
+    journal.accept(source, intent, receipt.id)
   }
   return result
 }
