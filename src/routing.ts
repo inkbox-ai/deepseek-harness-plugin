@@ -106,6 +106,7 @@ export function routeWebhook(
     return {
       eventId,
       ...(text(message.id) ? { messageId: text(message.id)! } : {}),
+      ...(payload.companion || message.is_group === true ? { group: true } : {}),
       sender: from,
       routeKey: contactRoute(data, from, routingKey),
       channel: 'email',

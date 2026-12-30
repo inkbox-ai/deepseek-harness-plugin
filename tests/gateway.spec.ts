@@ -633,6 +633,44 @@ describe('gateway lifecycle and delivery', () => {
     await gateway.close()
   })
 
+  it.each(['email', 'sms'])('tracks an email steered into an active %s turn', async (channel) => {
+    const { gateway } = await harness()
+    const agent = {} as Agent
+    let release: (value: string) => void = () => {}
+    vi.spyOn(gateway.agents, 'routeForAgent').mockReturnValue('contact:contact-1')
+    const run = vi.spyOn(gateway.agents, 'run').mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          release = resolve
+        }),
+    )
+    vi.spyOn(gateway.agents, 'steer').mockResolvedValue()
+    try {
+      const payload = await (channel === 'email' ? email : sms)('first').json()
+      if (channel === 'email') payload.data.message.id = '12345678-1234-4123-8123-123456789abc'
+      await gateway.dispatchVerified(payload, 'inkbox')
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce())
+      const before = gateway.scheduleEmail(agent)
+      if (channel === 'email') {
+        expect(before?.source).toMatchObject({ messageId: payload.data.message.id })
+        expect(before?.validate('identity-1', 'first-job')).toBe(1)
+        expect(() => before?.validate('wrong', 'first-job')).toThrow(/retired/)
+      } else {
+        expect(before?.source).toEqual({})
+        expect(before?.validate('identity-1', 'first-job')).toBeUndefined()
+      }
+      await gateway.handleRequest(email('second'))
+      expect(() => before?.validate('identity-1', 'first-job')).toThrow(/retired/)
+      expect(before?.validate('identity-1', 'second-job')).toBe(2)
+      expect(() => before?.validate('wrong', 'second-job')).toThrow(/retired/)
+      expect(() => before?.validate('identity-1', 'first-job')).toThrow(/retired/)
+      expect(gateway.scheduleEmail(agent)?.source).toEqual({})
+    } finally {
+      release('[SILENT]')
+      await gateway.close()
+    }
+  })
+
   it('routes approval prompts and email answers through the same contact channel', async () => {
     const { gateway, identity } = await harness(30_000)
     const agent = {} as Agent

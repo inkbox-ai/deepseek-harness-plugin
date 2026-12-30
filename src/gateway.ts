@@ -1114,6 +1114,48 @@ export class Gateway {
     return route ? this.queues.get(route)?.active?.events.at(-1) : undefined
   }
 
+  /** A batched or steered prompt cannot identify a unique requester. */
+  scheduleEmail(agent: Agent) {
+    const route = this.agents.routeForAgent(agent)
+    if (!route) return
+    const active = this.queues.get(route)?.active
+    if (!active) return
+    const first = active.events[0]
+    const identity = this.identity
+    // A steer adds a step to this same native turn. Pin the event count per
+    // create so it fences in-flight writes and their retries, not later jobs.
+    const counts = new Map<string, number>()
+    return {
+      source:
+        active.events.length === 1 && first?.channel === 'email' && !first.group
+          ? { messageId: first.messageId, sender: first.sender }
+          : {},
+      validate: (id: string, callId: string) => {
+        const count = counts.get(callId) ?? active.events.length
+        // A text turn can acquire an email later. Remember earlier calls
+        // without adding email handling to a text-only schedule.
+        if (!active.events.some((event) => event.channel === 'email')) {
+          counts.set(callId, count)
+          return
+        }
+        if (
+          !identity ||
+          identity.id !== id ||
+          this.identity !== identity ||
+          this.closing ||
+          active.abort.signal.aborted ||
+          active.phase !== 'generating' ||
+          active.events.length !== count ||
+          this.agents.routeForAgent(agent) !== route ||
+          this.queues.get(route)?.active !== active
+        )
+          throw new Error('The original email turn was retired')
+        counts.set(callId, count)
+        return count
+      },
+    }
+  }
+
   ownsAgent(agent: Agent): boolean {
     return this.agents.routeForAgent(agent) !== undefined
   }

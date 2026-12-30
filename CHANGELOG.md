@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.15 (unreleased)
+
+- Honor the original reply address when scheduling email reminders and keep silent tasks silent. Use the selected model for each hosted turn.
+
 ## 0.2.14 (unreleased)
 
 - Choose sender-only delivery for final email replies with `inkbox_reply_current`. The default remains reply-all.

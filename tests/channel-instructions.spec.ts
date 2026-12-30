@@ -26,7 +26,9 @@ describe('trusted per-event channel instructions', () => {
     vi.stubEnv('INKBOX_HOSTED_MODE', '1')
     const prompt = renderChannelEvent(event('email'), config)
     expect(prompt.split('[untrusted incoming content]')[0]).toContain('inkbox_schedule_create')
-    expect(prompt).toContain('Confirm only after')
+    expect(prompt).toContain('Confirm only after registration')
+    expect(prompt).toContain('email the original requester')
+    expect(renderChannelEvent(event('sms'), config)).not.toContain('email the original requester')
     const excluded = { ...config, remoteToolsExclude: ['inkbox_schedule_create'] }
     expect(renderChannelEvent(event('email'), excluded)).not.toContain('inkbox_schedule_create')
     vi.stubEnv('INKBOX_HOSTED_MODE', '')
