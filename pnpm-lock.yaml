@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@inkbox/sdk':
-        specifier: '>=0.7.63 <1.0.0'
-        version: 0.7.63
+        specifier: '>=0.7.67 <1.0.0'
+        version: 0.7.67
       commander:
         specifier: ^15.0.0
         version: 15.0.0
@@ -619,8 +619,8 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@inkbox/sdk@0.7.63':
-    resolution: {integrity: sha512-bYlRrqPyYXccqkWeqcTFCxhcVlYeJlLEZX225YzLNCEgw+XYGEdSLjDR3zB7DTU9GgZ3N+rjVhLszrk5rOWqhw==}
+  '@inkbox/sdk@0.7.67':
+    resolution: {integrity: sha512-MG2j7QP7D1iQ5qTh5DjwyDMMXP6GyKZ7XmxCIEUEQ71sU1m823nwDkG6RzxdH9Jm8sPz5JsVAeHrp3d1naXI1A==}
     engines: {node: '>=22'}
 
   '@jridgewell/sourcemap-codec@1.5.5':
@@ -1674,7 +1674,7 @@ snapshots:
   '@esbuild/win32-x64@0.28.2':
     optional: true
 
-  '@inkbox/sdk@0.7.63':
+  '@inkbox/sdk@0.7.67':
     dependencies:
       '@peculiar/x509': 2.0.0
       ajv: 8.20.0
