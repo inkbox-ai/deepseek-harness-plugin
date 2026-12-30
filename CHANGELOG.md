@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.16 (unreleased)
+
+Require Inkbox SDK 0.7.67 for consistent SMS consent errors and model selection.
+
 ## 0.2.15 (unreleased)
 
 - Honor the original reply address when scheduling email reminders and keep silent tasks silent. Use the selected model for each hosted turn.
